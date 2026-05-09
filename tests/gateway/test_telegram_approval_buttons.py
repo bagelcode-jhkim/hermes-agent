@@ -524,3 +524,118 @@ class TestTelegramApprovalCallback:
         query.answer.assert_called_once()
         query.edit_message_text.assert_called_once()
         assert (tmp_path / ".update_response").read_text() == "n"
+
+
+class TestTelegramSkillPicker:
+    """Test Telegram /skill picker inline keyboard and callbacks."""
+
+    @pytest.mark.asyncio
+    async def test_send_skill_picker_stores_state_and_inline_keyboard(self):
+        adapter = _make_adapter()
+        mock_msg = MagicMock()
+        mock_msg.message_id = 77
+        adapter._bot.send_message = AsyncMock(return_value=mock_msg)
+
+        result = await adapter.send_skill_picker(
+            "12345",
+            [
+                {"command": "/youtube-content", "name": "youtube-content", "description": "YouTube"},
+                {"command": "/github-pr-workflow", "name": "github-pr-workflow", "description": "GitHub"},
+            ],
+            query="you",
+            metadata={"thread_id": "999"},
+        )
+
+        assert result.success is True
+        assert result.message_id == "77"
+        kwargs = adapter._bot.send_message.call_args[1]
+        assert kwargs["chat_id"] == 12345
+        assert "Skill picker" in kwargs["text"]
+        assert kwargs["reply_markup"] is not None
+        assert kwargs.get("message_thread_id") == 999
+        assert len(adapter._skill_picker_state) == 1
+        state = next(iter(adapter._skill_picker_state.values()))
+        assert state["query"] == "you"
+        assert state["matches"][0]["command"] == "/youtube-content"
+
+    @pytest.mark.asyncio
+    async def test_skill_picker_callback_invokes_selected_skill_command(self):
+        adapter = _make_adapter()
+        adapter._message_handler = AsyncMock(return_value=None)
+        adapter._skill_picker_state["tok123"] = {
+            "matches": [
+                {"command": "/youtube-content", "name": "youtube-content", "description": "YouTube"},
+            ],
+            "query": "you",
+            "chat_id": "12345",
+            "thread_id": None,
+        }
+
+        query = AsyncMock()
+        query.data = "sk:tok123:0"
+        query.message = MagicMock()
+        query.message.message_id = 77
+        query.message.chat_id = 12345
+        query.message.chat.id = 12345
+        query.message.chat.type = "private"
+        query.message.chat.full_name = "Tester Chat"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = 111
+        query.from_user.first_name = "Tester"
+        query.from_user.full_name = "Tester User"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+
+        update = MagicMock()
+        update.callback_query = query
+        context = MagicMock()
+
+        await adapter._handle_callback_query(update, context)
+
+        query.answer.assert_called_once()
+        query.edit_message_text.assert_called_once()
+        if adapter._background_tasks:
+            await asyncio.gather(*list(adapter._background_tasks))
+        adapter._message_handler.assert_awaited_once()
+        event = adapter._message_handler.call_args.args[0]
+        assert event.text == "/youtube-content"
+        assert event.source.platform == Platform.TELEGRAM
+        assert event.source.chat_id == "12345"
+        assert "tok123" not in adapter._skill_picker_state
+
+    @pytest.mark.asyncio
+    async def test_skill_picker_callback_pages_results(self):
+        adapter = _make_adapter()
+        matches = [
+            {"command": f"/skill-{i}", "name": f"skill-{i}", "description": ""}
+            for i in range(12)
+        ]
+        adapter._skill_picker_state["tok123"] = {
+            "matches": matches,
+            "query": "skill",
+            "chat_id": "12345",
+            "thread_id": None,
+        }
+
+        query = AsyncMock()
+        query.data = "sp:tok123:1"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.id = 12345
+        query.message.chat.type = "private"
+        query.from_user = MagicMock()
+        query.from_user.id = 111
+        query.from_user.first_name = "Tester"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+
+        update = MagicMock()
+        update.callback_query = query
+        context = MagicMock()
+
+        await adapter._handle_callback_query(update, context)
+
+        query.edit_message_text.assert_called_once()
+        assert "9–12 of 12" in query.edit_message_text.call_args[1]["text"]
+        query.answer.assert_called_once()
