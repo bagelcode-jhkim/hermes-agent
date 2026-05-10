@@ -349,6 +349,8 @@ def _resolve_runtime_from_pool_entry(
         "base_url": base_url,
         "api_key": api_key,
         "source": getattr(entry, "source", "pool"),
+        "credential_id": getattr(entry, "id", None),
+        "credential_label": getattr(entry, "label", None),
         "credential_pool": pool,
         "requested_provider": requested_provider,
     }
