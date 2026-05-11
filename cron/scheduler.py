@@ -1341,10 +1341,14 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         except Exception:
             pass
 
-        # Reasoning config from config.yaml
+        # Reasoning config: per-job override wins; otherwise inherit config.yaml.
         from hermes_constants import parse_reasoning_effort
-        effort = str(_cfg.get("agent", {}).get("reasoning_effort", "")).strip()
-        reasoning_config = parse_reasoning_effort(effort)
+        job_effort = str(job.get("reasoning_effort", "")).strip()
+        if job_effort:
+            reasoning_config = parse_reasoning_effort(job_effort)
+        else:
+            effort = str(_cfg.get("agent", {}).get("reasoning_effort", "")).strip()
+            reasoning_config = parse_reasoning_effort(effort)
 
         # Prefill messages from env or config.yaml
         prefill_messages = None
