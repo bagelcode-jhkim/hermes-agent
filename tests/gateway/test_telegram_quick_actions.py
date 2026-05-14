@@ -269,6 +269,7 @@ class TestTelegramQuickActionsCallback:
         assert routing[0]["status"] == "candidate"
         assert routing[0]["recommended_targets"] == ["cortex_memory"]
         assert routing[0]["memory"]["project"] == "hermes"
+        assert routing[0]["source_key"] == "telegram:12345:3220:888"
 
     @pytest.mark.asyncio
     async def test_callback_loads_persisted_payload_after_restart(self, tmp_path):

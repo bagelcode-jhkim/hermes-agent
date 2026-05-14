@@ -1,0 +1,23 @@
+{
+  "run_id": "run_zombie_001",
+  "task_id": "task_126",
+  "status": "live",
+  "owner": {
+    "pid": 7272,
+    "hostname": "local-devbox",
+    "session_kind": "worker",
+    "process_start_time": 44444444
+  },
+  "telemetry": {
+    "live_receipt_dir": "receipts/live/run_zombie_001",
+    "last_receipt_at": "2026-05-13T15:30:00Z",
+    "last_receipt_seq": 2
+  },
+  "probe": {
+    "last_probe_result": "failed",
+    "last_probe_detail": "owner process missing"
+  },
+  "quarantine": {
+    "is_quarantined": false
+  }
+}

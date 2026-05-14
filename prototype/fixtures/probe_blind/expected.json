@@ -1,0 +1,7 @@
+{
+  "base_state": "probe_blind",
+  "is_quarantined": false,
+  "reason_code": "probe_inconclusive_live_evidence_insufficient",
+  "suggested_action_class": "reprobe",
+  "projection_mismatch": false
+}

@@ -1,0 +1,22 @@
+{
+  "run_id": "run_healthy_001",
+  "task_id": "task_123",
+  "status": "live",
+  "owner": {
+    "pid": 4242,
+    "hostname": "local-devbox",
+    "session_kind": "worker",
+    "process_start_time": 11111111
+  },
+  "telemetry": {
+    "live_receipt_dir": "receipts/live/run_healthy_001",
+    "last_receipt_at": "2026-05-13T16:00:20Z",
+    "last_receipt_seq": 7
+  },
+  "probe": {
+    "last_probe_result": "ok"
+  },
+  "quarantine": {
+    "is_quarantined": false
+  }
+}

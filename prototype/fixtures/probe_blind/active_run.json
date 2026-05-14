@@ -1,0 +1,23 @@
+{
+  "run_id": "run_blind_001",
+  "task_id": "task_125",
+  "status": "probe_blind",
+  "owner": {
+    "pid": 6161,
+    "hostname": "local-devbox",
+    "session_kind": "worker",
+    "process_start_time": 33333333
+  },
+  "telemetry": {
+    "live_receipt_dir": "receipts/live/run_blind_001",
+    "last_receipt_at": "2026-05-13T15:50:00Z",
+    "last_receipt_seq": 3
+  },
+  "probe": {
+    "last_probe_result": "blind",
+    "last_probe_detail": "socket timeout"
+  },
+  "quarantine": {
+    "is_quarantined": false
+  }
+}

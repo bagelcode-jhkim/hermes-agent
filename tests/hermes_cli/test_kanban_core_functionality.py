@@ -3436,6 +3436,104 @@ def test_gateway_dispatcher_watcher_env_truthy_uses_config(monkeypatch):
     )
 
 
+def test_gateway_dispatcher_watcher_applies_global_max_spawn_across_boards(monkeypatch):
+    """A single configured slot is global across boards, not per-board."""
+    import asyncio
+    from types import SimpleNamespace
+    import hermes_cli.config as _cfg_mod
+    import gateway.run as run_mod
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+
+    monkeypatch.setattr(
+        _cfg_mod,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "dispatch_in_gateway": True,
+                "dispatch_interval_seconds": 1,
+                "max_spawn": 1,
+            }
+        },
+    )
+
+    calls = []
+
+    class _Cursor:
+        def fetchone(self):
+            return (0,)
+
+    class _Conn:
+        def __init__(self, slug):
+            self.slug = slug
+
+        def execute(self, sql):
+            assert "COUNT(*)" in sql
+            return _Cursor()
+
+        def close(self):
+            return None
+
+    def _connect(*, board=None, **kwargs):
+        return _Conn(board)
+
+    def _dispatch_once(conn, board=None, max_spawn=None, failure_limit=None):
+        calls.append((board, max_spawn))
+        spawned = [(f"t_{board}", "mina", "/tmp/ws")] if board == "board-a" and max_spawn == 1 else []
+        return SimpleNamespace(
+            spawned=spawned,
+            reclaimed=0,
+            auto_quarantined=[],
+            auto_quarantine_reason_codes={},
+        )
+
+    monkeypatch.setattr(
+        run_mod,
+        "asyncio",
+        SimpleNamespace(
+            sleep=None,
+            to_thread=None,
+            CancelledError=asyncio.CancelledError,
+        ),
+        raising=False,
+    )
+
+    sleep_calls = {"count": 0}
+
+    async def _fake_sleep(_seconds):
+        sleep_calls["count"] += 1
+        if sleep_calls["count"] >= 2:
+            runner._running = False
+
+    async def _fake_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    run_mod.asyncio.sleep = _fake_sleep
+    run_mod.asyncio.to_thread = _fake_to_thread
+
+    fake_kb = SimpleNamespace(
+        DEFAULT_BOARD="default",
+        DEFAULT_FAILURE_LIMIT=2,
+        list_boards=lambda include_archived=False: [
+            {"slug": "board-a"},
+            {"slug": "board-b"},
+        ],
+        read_board_metadata=lambda slug: {"slug": slug},
+        connect=_connect,
+        dispatch_once=_dispatch_once,
+        has_spawnable_ready=lambda conn: False,
+    )
+    import hermes_cli as hermes_cli_pkg
+    monkeypatch.setitem(__import__("sys").modules, "hermes_cli.kanban_db", fake_kb)
+    monkeypatch.setattr(hermes_cli_pkg, "kanban_db", fake_kb, raising=False)
+
+    asyncio.run(asyncio.wait_for(runner._kanban_dispatcher_watcher(), timeout=3.0))
+
+    assert calls[:2] == [("board-a", 1), ("board-b", 0)]
+
+
 # ---------------------------------------------------------------------------
 # Hallucination gate (created_cards verify + prose scan)
 # ---------------------------------------------------------------------------

@@ -1,4 +1,7 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
 
 from agent.account_usage import (
     AccountUsageSnapshot,
@@ -6,6 +9,11 @@ from agent.account_usage import (
     fetch_account_usage,
     render_account_usage_lines,
 )
+
+
+@pytest.fixture(autouse=True)
+def _disable_codexbar_by_default(monkeypatch):
+    monkeypatch.setattr("agent.account_usage._codexbar_enabled_provider_ids", lambda: set())
 
 
 class _Response:
@@ -379,3 +387,131 @@ def test_fetch_account_usage_openrouter_falls_back_to_credential_pool(monkeypatc
         ),
     )
     assert "Credits balance: $8.00" in snapshot.details
+
+
+def test_fetch_account_usage_uses_codexbar_for_codex_when_enabled(monkeypatch):
+    monkeypatch.setattr("agent.account_usage._codexbar_enabled_provider_ids", lambda: {"codex"})
+    monkeypatch.setattr(
+        "agent.account_usage.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            stdout=(
+                "[codex notify] remoteControl/status/changed\n"
+                '[{"usage":{"updatedAt":"2026-05-12T16:14:22Z","loginMethod":"pro",'
+                '"primary":{"usedPercent":1,"windowMinutes":300,"resetsAt":"2026-05-12T20:51:49Z",'
+                '"resetDescription":"1:51PM"},'
+                '"secondary":{"usedPercent":6,"windowMinutes":10080,"resetsAt":"2026-05-18T23:05:18Z",'
+                '"resetDescription":"May 18 4:05PM"}},'
+                '"credits":{"remaining":0},"provider":"codex","source":"codex-cli"}]'
+            ),
+            stderr="",
+            returncode=0,
+        ),
+    )
+
+    snapshot = fetch_account_usage("openai-codex")
+
+    assert snapshot is not None
+    assert snapshot.provider == "openai-codex"
+    assert snapshot.plan == "Pro"
+    assert snapshot.source == "codexbar:codex-cli"
+    assert [(w.label, w.used_percent) for w in snapshot.windows] == [
+        ("Session", 1.0),
+        ("Weekly", 6.0),
+    ]
+    assert "Credits balance: $0.00" in snapshot.details
+
+
+def test_fetch_account_usage_uses_codexbar_for_gemini_when_enabled(monkeypatch):
+    monkeypatch.setattr("agent.account_usage._codexbar_enabled_provider_ids", lambda: {"gemini"})
+    monkeypatch.setattr(
+        "agent.account_usage.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            stdout=(
+                '[{"version":"0.39.1","usage":{"loginMethod":"Paid",'
+                '"updatedAt":"2026-05-12T16:14:27Z",'
+                '"primary":{"usedPercent":0.2,"windowMinutes":1440,"resetsAt":"2026-05-13T06:21:24Z",'
+                '"resetDescription":"Resets in 14h 6m"},'
+                '"secondary":{"usedPercent":0,"windowMinutes":1440,"resetsAt":"2026-05-13T16:14:27Z",'
+                '"resetDescription":"Resets in 23h 59m"},'
+                '"tertiary":{"usedPercent":0,"windowMinutes":1440,"resetsAt":"2026-05-13T16:14:27Z",'
+                '"resetDescription":"Resets in 23h 59m"}},'
+                '"source":"api","provider":"gemini"}]'
+            ),
+            stderr="",
+            returncode=0,
+        ),
+    )
+
+    snapshot = fetch_account_usage("gemini")
+
+    assert snapshot is not None
+    assert snapshot.provider == "gemini"
+    assert snapshot.plan == "Paid"
+    assert [w.label for w in snapshot.windows] == [
+        "Primary quota",
+        "Secondary quota",
+        "Tertiary quota",
+    ]
+
+
+def test_fetch_account_usage_uses_codexbar_for_openrouter_when_enabled(monkeypatch):
+    monkeypatch.setattr("agent.account_usage._codexbar_enabled_provider_ids", lambda: {"openrouter"})
+    monkeypatch.setattr(
+        "agent.account_usage.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            stdout=(
+                '[{"source":"api","usage":{"updatedAt":"2026-05-12T16:14:29Z",'
+                '"openRouterUsage":{"totalUsage":1.57578616,"balance":8.42421384,"keyDataFetched":true,'
+                '"totalCredits":10,"keyUsage":1.57332076,"usedPercent":15.7578616}},'
+                '"provider":"openrouter"}]'
+            ),
+            stderr="",
+            returncode=0,
+        ),
+    )
+
+    snapshot = fetch_account_usage("openrouter")
+
+    assert snapshot is not None
+    assert snapshot.provider == "openrouter"
+    assert snapshot.source == "codexbar:api"
+    assert snapshot.windows == (
+        AccountUsageWindow(
+            label="Credits balance",
+            used_percent=15.7578616,
+            detail="$8.42 remaining",
+        ),
+    )
+    assert "Credits balance: $8.42" in snapshot.details
+    assert "API key usage: $1.57 key • $1.58 total" in snapshot.details
+
+
+def test_fetch_account_usage_falls_back_to_legacy_when_codexbar_provider_disabled(monkeypatch):
+    monkeypatch.setattr("agent.account_usage._codexbar_enabled_provider_ids", lambda: set())
+    monkeypatch.setattr(
+        "agent.account_usage.resolve_codex_runtime_credentials",
+        lambda refresh_if_expiring=True: {
+            "provider": "openai-codex",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "api_key": "access-token",
+        },
+    )
+    monkeypatch.setattr("agent.account_usage._read_codex_tokens", lambda: {"tokens": {}})
+    monkeypatch.setattr(
+        "agent.account_usage.httpx.Client",
+        lambda timeout=15.0: _Client(
+            {
+                "plan_type": "pro",
+                "rate_limit": {
+                    "primary_window": {"used_percent": 11, "reset_at": 1_900_000_000},
+                },
+            }
+        ),
+    )
+
+    snapshot = fetch_account_usage("openai-codex")
+
+    assert snapshot is not None
+    assert snapshot.source == "usage_api"
+    assert snapshot.windows[0].label == "Session"
+    assert snapshot.windows[0].used_percent == 11.0

@@ -915,6 +915,8 @@ def test_kanban_guidance_prompt_size_bounded(monkeypatch, tmp_path):
     assert 1_500 < len(KANBAN_GUIDANCE) < 4_096, (
         f"KANBAN_GUIDANCE is {len(KANBAN_GUIDANCE)} chars — too short (missing?) or too long"
     )
+    assert "Match the task language" in KANBAN_GUIDANCE
+    assert "keep those durable task fields in Korean too" in KANBAN_GUIDANCE
 
 
 # ---------------------------------------------------------------------------

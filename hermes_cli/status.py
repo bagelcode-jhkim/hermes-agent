@@ -6,6 +6,7 @@ Shows the status of all Hermes Agent components.
 
 import os
 import sys
+import json
 import subprocess  # noqa: F401 — re-exported for tests that monkeypatch status.subprocess to guard against regressions
 import importlib.util
 from pathlib import Path
@@ -18,6 +19,10 @@ from hermes_cli.config import get_env_path, get_env_value, get_hermes_home, load
 from hermes_cli.models import provider_label
 from hermes_cli.nous_subscription import get_nous_subscription_features
 from hermes_cli.runtime_provider import resolve_requested_provider
+from hermes_cli.runtime_watchdog import (
+    humanize_auto_quarantine_reason,
+    summarize_auto_quarantine_reason_counts,
+)
 from hermes_cli.vercel_auth import describe_vercel_auth
 from hermes_constants import OPENROUTER_MODELS_URL
 from tools.tool_backend_helpers import managed_nous_tools_enabled
@@ -82,6 +87,94 @@ def _effective_provider_label() -> str:
         effective = "custom"
 
     return provider_label(effective)
+
+
+def _kanban_runtime_guardrails_rollup() -> dict:
+    """Return compact auto-quarantine rollup for the active kanban board."""
+    try:
+        from hermes_cli import kanban_db
+
+        kanban_db.init_db()
+        conn = kanban_db.connect()
+    except Exception:
+        return {
+            "active_quarantine_count": 0,
+            "auto_quarantined_active_count": 0,
+            "recent_auto_quarantine_count": 0,
+            "reason_codes": {},
+            "top_reason_code": None,
+            "top_reason_label": None,
+            "latest_auto_quarantine_at": 0,
+        }
+
+    try:
+        active_rows = conn.execute(
+            "SELECT task_id, reason_code FROM task_quarantines WHERE released_at IS NULL"
+        ).fetchall()
+        active_quarantine_count = len(active_rows)
+        auto_quarantined_active_ids = sorted(
+            {
+                str(row["task_id"])
+                for row in active_rows
+                if str(row["reason_code"] or "").strip()
+            }
+        )
+
+        reason_codes: dict[str, int] = {}
+        latest_auto_quarantine_at = 0
+        recent_auto_quarantine_count = 0
+        event_rows = conn.execute(
+            "SELECT payload, created_at FROM task_events WHERE kind = 'watchdog_observed' ORDER BY created_at ASC, id ASC"
+        ).fetchall()
+        for row in event_rows:
+            raw_payload = row["payload"]
+            if not raw_payload:
+                continue
+            try:
+                payload = json.loads(raw_payload)
+            except Exception:
+                continue
+            if not isinstance(payload, dict) or not payload.get("auto_quarantine_triggered"):
+                continue
+            recent_auto_quarantine_count += 1
+            try:
+                latest_auto_quarantine_at = max(latest_auto_quarantine_at, int(row["created_at"] or 0))
+            except Exception:
+                pass
+            rc = payload.get("auto_quarantine_reason_code") or payload.get("reason_code")
+            if rc:
+                key = str(rc)
+                reason_codes[key] = reason_codes.get(key, 0) + 1
+
+        top_reason_code, top_reason_label = summarize_auto_quarantine_reason_counts(reason_codes)
+        return {
+            "active_quarantine_count": active_quarantine_count,
+            "auto_quarantined_active_count": len(auto_quarantined_active_ids),
+            "recent_auto_quarantine_count": recent_auto_quarantine_count,
+            "reason_codes": reason_codes,
+            "top_reason_code": top_reason_code,
+            "top_reason_label": top_reason_label,
+            "latest_auto_quarantine_at": latest_auto_quarantine_at,
+        }
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _kanban_dispatch_slot_summary(config: dict) -> str:
+    """Return a compact status label for kanban live concurrency."""
+    raw = (config.get("kanban") or {}).get("max_spawn")
+    try:
+        value = int(raw)
+    except Exception:
+        value = 0
+    if value <= 0:
+        return "unbounded"
+    if value == 1:
+        return "1 active worker"
+    return f"{value} active workers"
 
 
 from hermes_constants import is_termux as _is_termux
@@ -488,6 +581,23 @@ def show_status(args):
         else:
             print(f"  Status:       {color('N/A', Colors.DIM)}")
             print("  Manager:      (not supported on this platform)")
+
+    # =========================================================================
+    # Kanban Runtime Guardrails
+    # =========================================================================
+    print()
+    print(color("◆ Kanban Runtime Guardrails", Colors.CYAN, Colors.BOLD))
+    guardrails = _kanban_runtime_guardrails_rollup()
+    print(f"  Active slot:  {_kanban_dispatch_slot_summary(config)}")
+    print(f"  Active holds: {guardrails['active_quarantine_count']}")
+    print(f"  Auto-held:    {guardrails['auto_quarantined_active_count']}")
+    print(f"  Recent auto:  {guardrails['recent_auto_quarantine_count']}")
+    top_reason_code = guardrails.get("top_reason_code")
+    top_reason_label = guardrails.get("top_reason_label") or humanize_auto_quarantine_reason(top_reason_code)
+    if top_reason_code and top_reason_label:
+        print(f"  Top reason:   {top_reason_label} ({top_reason_code})")
+    elif top_reason_code:
+        print(f"  Top reason:   {top_reason_code}")
 
     # =========================================================================
     # Cron Jobs

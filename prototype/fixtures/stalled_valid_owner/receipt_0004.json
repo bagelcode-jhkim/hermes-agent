@@ -1,0 +1,8 @@
+{
+  "run_id": "run_stalled_001",
+  "task_id": "task_124",
+  "seq": 4,
+  "kind": "heartbeat",
+  "runtime_state": "live",
+  "emitted_at": "2026-05-13T15:55:00Z"
+}

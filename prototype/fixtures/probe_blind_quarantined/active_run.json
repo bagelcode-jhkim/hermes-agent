@@ -1,0 +1,26 @@
+{
+  "run_id": "run_blind_q_001",
+  "task_id": "task_127",
+  "status": "probe_blind",
+  "owner": {
+    "pid": 8282,
+    "hostname": "local-devbox",
+    "session_kind": "worker",
+    "process_start_time": 55555555
+  },
+  "telemetry": {
+    "live_receipt_dir": "receipts/live/run_blind_q_001",
+    "last_receipt_at": "2026-05-13T15:48:00Z",
+    "last_receipt_seq": 5
+  },
+  "probe": {
+    "last_probe_result": "blind",
+    "last_probe_detail": "three consecutive inconclusive probes"
+  },
+  "quarantine": {
+    "is_quarantined": true,
+    "reason_code": "repeated_blind_probe",
+    "since": "2026-05-13T16:01:10Z",
+    "clear_policy": "manual_only"
+  }
+}

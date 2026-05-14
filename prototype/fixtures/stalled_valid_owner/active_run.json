@@ -1,0 +1,22 @@
+{
+  "run_id": "run_stalled_001",
+  "task_id": "task_124",
+  "status": "live",
+  "owner": {
+    "pid": 5151,
+    "hostname": "local-devbox",
+    "session_kind": "worker",
+    "process_start_time": 22222222
+  },
+  "telemetry": {
+    "live_receipt_dir": "receipts/live/run_stalled_001",
+    "last_receipt_at": "2026-05-13T15:55:00Z",
+    "last_receipt_seq": 4
+  },
+  "probe": {
+    "last_probe_result": null
+  },
+  "quarantine": {
+    "is_quarantined": false
+  }
+}

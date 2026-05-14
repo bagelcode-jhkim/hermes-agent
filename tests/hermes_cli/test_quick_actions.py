@@ -14,6 +14,9 @@ from hermes_cli.quick_actions import (
     list_candidates,
     promote_candidate,
     prune_active_actions,
+    _derive_source_key,
+    _linear_issue_description,
+    _linear_issue_args,
 )
 
 def _qa_dir(tmp_path):
@@ -236,3 +239,51 @@ def test_prune_active_actions_removes_stale_and_can_drop_undated(tmp_path):
     assert result == {"kept": 1, "removed": 1, "total": 2}
     kept = json.loads((_qa_dir(tmp_path) / "active_actions.json").read_text())
     assert set(kept) == {"fresh"}
+
+
+def test_derive_source_key_priority(tmp_path):
+    assert _derive_source_key({}) == "telegram"
+    assert _derive_source_key({"source_key": "override"}) == "override"
+    assert _derive_source_key({"linear": {"source_key": "linear-key"}}) == "linear-key"
+    assert _derive_source_key({"chat_id": "123", "message_id": "456"}) == "telegram:123::456"
+    assert _derive_source_key({
+        "source": {"chat_id": "a", "thread_id": "b", "message_id": "c"},
+    }) == "telegram:a:b:c"
+
+
+def test_linear_issue_description_uses_explicit_linear_description(tmp_path):
+    desc = _linear_issue_description(
+        {"linear": {"description": "preset body"}},
+        {},
+    )
+    assert desc == "preset body"
+
+
+def test_linear_issue_description_fallback_uses_derived_source_key(tmp_path):
+    desc = _linear_issue_description(
+        {"title": "T", "content": "C", "chat_id": "111", "message_id": "222"},
+        {},
+    )
+    assert "요약" in desc
+    assert "T" in desc
+    assert "source_key: telegram:111::222" in desc
+
+
+def test_linear_issue_args_include_source_key(tmp_path):
+    args = _linear_issue_args(
+        {"title": "T", "content": "C", "chat_id": "111", "message_id": "222"},
+        {},
+    )
+    assert "--source-key" in args
+    idx = args.index("--source-key")
+    assert args[idx + 1] == "telegram:111::222"
+
+
+def test_linear_issue_args_explicit_source_key_wins(tmp_path):
+    args = _linear_issue_args(
+        {"title": "T", "content": "C", "linear": {"source_key": "explicit"}},
+        {},
+    )
+    idx = args.index("--source-key")
+    assert args[idx + 1] == "explicit"
+

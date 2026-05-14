@@ -1,0 +1,7 @@
+{
+  "base_state": "stalled",
+  "is_quarantined": false,
+  "reason_code": "stale_live_receipt_owner_still_valid",
+  "suggested_action_class": "reprobe",
+  "projection_mismatch": false
+}

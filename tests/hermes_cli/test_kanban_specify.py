@@ -84,6 +84,11 @@ def test_extract_json_blob_returns_none_for_unparseable():
     assert spec._extract_json_blob("{not: valid}") is None
 
 
+def test_specifier_prompt_includes_language_match_rule():
+    assert "Match the language of the source task" in spec._SYSTEM_PROMPT
+    assert "return both `title` and `body` in Korean" in spec._SYSTEM_PROMPT
+
+
 # ---------------------------------------------------------------------------
 # specify_task (module-level entry point)
 # ---------------------------------------------------------------------------

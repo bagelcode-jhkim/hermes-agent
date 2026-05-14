@@ -774,7 +774,9 @@ KANBAN_COMPLETE_SCHEMA = {
                 "description": (
                     "Human-readable handoff, 1-3 sentences. Appears in "
                     "Run History on the dashboard and in downstream "
-                    "workers' context."
+                    "workers' context. Use the same working language as "
+                    "the user / parent task unless the task explicitly "
+                    "requires another language."
                 ),
             },
             "metadata": {
@@ -837,7 +839,8 @@ KANBAN_BLOCK_SCHEMA = {
                 "description": (
                     "What you need answered, in one or two sentences. "
                     "Don't paste the whole conversation; the human has "
-                    "the board and can ask follow-ups via comments."
+                    "the board and can ask follow-ups via comments. Match "
+                    "the task's working language."
                 ),
             },
         },
@@ -892,7 +895,11 @@ KANBAN_COMMENT_SCHEMA = {
             },
             "body": {
                 "type": "string",
-                "description": "Markdown-supported comment body.",
+                "description": (
+                    "Markdown-supported comment body. Use the same working "
+                    "language as the task unless another language is "
+                    "explicitly required."
+                ),
             },
         },
         "required": ["task_id", "body"],
@@ -930,7 +937,9 @@ KANBAN_CREATE_SCHEMA = {
                 "description": (
                     "Opening post: full spec, acceptance criteria, "
                     "links. The assigned worker reads this as part of "
-                    "its context."
+                    "its context. Write it in the user's / parent task's "
+                    "working language unless another language is explicitly "
+                    "required."
                 ),
             },
             "parents": {

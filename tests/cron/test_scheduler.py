@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch, MagicMock
 
 import pytest
@@ -1821,6 +1822,58 @@ class TestSilentDelivery:
         save_mock.assert_called_once_with("monitor-job", "# full output")
         deliver_mock.assert_not_called()
 
+
+class TestNoAgentOneshotClaiming:
+    def test_tick_does_not_rerun_claimed_no_agent_oneshot_after_crash(self, tmp_path, monkeypatch):
+        import cron.jobs as jobs_mod
+        import cron.scheduler as scheduler_mod
+        from cron.scheduler import tick
+
+        cron_dir = tmp_path / "cron"
+        cron_dir.mkdir()
+        monkeypatch.setattr(jobs_mod, "CRON_DIR", cron_dir)
+        monkeypatch.setattr(jobs_mod, "JOBS_FILE", cron_dir / "jobs.json")
+        monkeypatch.setattr(jobs_mod, "OUTPUT_DIR", cron_dir / "output")
+
+        lock_file = cron_dir / ".tick.lock"
+        monkeypatch.setattr(scheduler_mod, "_get_lock_paths", lambda: (cron_dir, lock_file))
+
+        due_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+        job = jobs_mod.create_job(
+            prompt="",
+            schedule=due_at.isoformat(),
+            script="restart-gateway-once.sh",
+            no_agent=True,
+            repeat=1,
+            deliver="local",
+        )
+
+        with pytest.raises(SystemExit):
+            with patch("cron.scheduler.run_job", side_effect=SystemExit("gateway restart")), \
+                 patch("cron.scheduler.save_job_output") as save_mock, \
+                 patch("cron.scheduler._deliver_result") as deliver_mock, \
+                 patch("cron.scheduler.mark_job_run") as mark_mock:
+                tick(verbose=False)
+
+        save_mock.assert_not_called()
+        deliver_mock.assert_not_called()
+        mark_mock.assert_not_called()
+
+        claimed = jobs_mod.get_job(job["id"])
+        assert claimed["state"] == "running"
+        assert claimed["next_run_at"] is None
+        assert claimed.get("claimed_at")
+
+        with patch("cron.scheduler.run_job") as rerun_mock, \
+             patch("cron.scheduler.save_job_output") as save_mock, \
+             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.scheduler.mark_job_run") as mark_mock:
+            assert tick(verbose=False) == 0
+
+        rerun_mock.assert_not_called()
+        save_mock.assert_not_called()
+        deliver_mock.assert_not_called()
+        mark_mock.assert_not_called()
 
 class TestBuildJobPromptSilentHint:
     """Verify _build_job_prompt always injects [SILENT] guidance."""

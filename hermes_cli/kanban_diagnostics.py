@@ -712,6 +712,9 @@ DIAGNOSTIC_KINDS = (
     "repeated_crashes",
     "stuck_in_blocked",
     "stranded_in_ready",
+    "watchdog_stalled",
+    "watchdog_probe_blind",
+    "watchdog_zombie_active",
 )
 
 
@@ -774,3 +777,178 @@ def severity_of_highest(diagnostics: Iterable[Diagnostic]) -> Optional[str]:
             highest_idx = idx
             highest = d.severity
     return highest
+
+
+def _watchdog_actions_for(task: Any, *, action_class: str) -> list[DiagnosticAction]:
+    running = _task_field(task, "status") == "running"
+    task_id = _task_field(task, "id", "")
+    actions: list[DiagnosticAction] = []
+    if action_class == "clear_active":
+        actions.append(DiagnosticAction(
+            kind="reclaim",
+            label="Reclaim task / clear active claim",
+            payload={},
+            suggested=True,
+        ))
+        actions.append(DiagnosticAction(
+            kind="quarantine_set",
+            label="Quarantine automatic actions",
+            payload={"reason_code": "runtime_zombie_active"},
+            suggested=False,
+        ))
+    elif action_class == "reprobe":
+        actions.append(DiagnosticAction(
+            kind="watchdog_refresh",
+            label="Re-run watchdog probe",
+            payload={"task_id": task_id},
+            suggested=True,
+        ))
+        actions.append(DiagnosticAction(
+            kind="quarantine_set",
+            label="Quarantine automatic actions",
+            payload={"reason_code": "runtime_probe_blind"},
+            suggested=False,
+        ))
+        actions.append(DiagnosticAction(
+            kind="cli_hint",
+            label="Copy watchdog CLI command",
+            payload={"command": f"hermes kanban watchdog {task_id}".strip()},
+            suggested=False,
+        ))
+    elif action_class == "quarantine_hold":
+        actions.append(DiagnosticAction(
+            kind="quarantine_release",
+            label="Release quarantine",
+            payload={},
+            suggested=True,
+        ))
+    actions.extend(_generic_recovery_actions(task, running=running))
+
+    seen: set[tuple[str, str]] = set()
+    deduped: list[DiagnosticAction] = []
+    for action in actions:
+        key = (action.kind, action.label)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(action)
+    return deduped
+
+
+def _latest_watchdog_observation(events: Iterable[Any], *, base_state: str) -> Optional[dict[str, Any]]:
+    latest: Optional[dict[str, Any]] = None
+    for ev in events:
+        if isinstance(ev, dict):
+            kind = ev.get("kind")
+            payload = ev.get("payload")
+        else:
+            kind = getattr(ev, "kind", None)
+            payload = getattr(ev, "payload", None)
+            if kind is None:
+                try:
+                    kind = ev["kind"]
+                except Exception:
+                    kind = None
+            if payload is None:
+                try:
+                    payload = ev["payload"]
+                except Exception:
+                    payload = None
+        if kind != "watchdog_observed":
+            continue
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                payload = None
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("base_state") != base_state:
+            continue
+        latest = payload
+    return latest
+
+
+def _runtime_watchdog_to_diagnostic(task: Any, result: Any, *, events: Optional[Iterable[Any]] = None) -> Optional[Diagnostic]:
+    base_state = getattr(result, "base_state", None)
+    if base_state not in {"stalled", "probe_blind", "zombie_active"}:
+        return None
+
+    kind = f"watchdog_{base_state}"
+    severity_map = {
+        "stalled": "warning",
+        "probe_blind": "error",
+        "zombie_active": "critical",
+    }
+    title_map = {
+        "stalled": "Runtime looks stalled",
+        "probe_blind": "Runtime probe is blind",
+        "zombie_active": "Active claim has no live runtime owner",
+    }
+    detail_map = {
+        "stalled": "A running task still has an active claim but its liveness evidence is stale.",
+        "probe_blind": "A running task still claims active work, but recent runtime probes could not confirm healthy execution.",
+        "zombie_active": "A running task still claims active work even though the current runtime owner no longer looks live.",
+    }
+    now_ts = int(time.time())
+    latest_observed = _latest_watchdog_observation(events or [], base_state=base_state)
+    data = {
+        "base_state": base_state,
+        "reason_code": getattr(result, "reason_code", None),
+        "suggested_action_class": getattr(result, "suggested_action_class", None),
+        "projection_mismatch": bool(getattr(result, "projection_mismatch", False)),
+        "is_quarantined": bool(getattr(result, "is_quarantined", False)),
+        "quarantine_reason_code": getattr(result, "quarantine_reason_code", None),
+    }
+    if latest_observed is not None:
+        for key in (
+            "prior_streak",
+            "reclaimed_recurrence",
+            "auto_quarantine_triggered",
+            "auto_quarantine_reason_code",
+        ):
+            if key in latest_observed:
+                data[key] = latest_observed.get(key)
+    return Diagnostic(
+        kind=kind,
+        severity=severity_map[base_state],
+        title=title_map[base_state],
+        detail=detail_map[base_state],
+        actions=_watchdog_actions_for(task, action_class=getattr(result, "suggested_action_class", "")),
+        first_seen_at=now_ts,
+        last_seen_at=now_ts,
+        count=1,
+        run_id=int(getattr(result, "run_id", 0) or 0) or None,
+        data=data,
+    )
+
+
+def compute_task_diagnostics_with_runtime(
+    conn,
+    task,
+    events: list,
+    runs: list,
+    *,
+    now: Optional[int] = None,
+    config: Optional[dict] = None,
+) -> list[Diagnostic]:
+    out = compute_task_diagnostics(task, events, runs, now=now, config=config)
+    if _task_field(task, "status") != "running":
+        return out
+    try:
+        from hermes_cli.runtime_watchdog import classify_task_runtime
+
+        result = classify_task_runtime(conn, _task_field(task, "id"))
+        diag = _runtime_watchdog_to_diagnostic(task, result, events=events)
+        if diag is not None:
+            out.append(diag)
+    except Exception:
+        pass
+    severity_idx = {s: i for i, s in enumerate(SEVERITY_ORDER)}
+    out.sort(
+        key=lambda d: (
+            -severity_idx.get(d.severity, -1),
+            -(d.last_seen_at or 0),
+        )
+    )
+    return out

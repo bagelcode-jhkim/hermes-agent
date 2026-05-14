@@ -857,6 +857,7 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                 job["last_error"] = error if not success else None
                 # Track delivery failures separately — cleared on successful delivery
                 job["last_delivery_error"] = delivery_error
+                job.pop("claimed_at", None)
                 
                 # Increment completed count
                 if job.get("repeat"):
@@ -910,30 +911,57 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
 
 
 def advance_next_run(job_id: str) -> bool:
-    """Preemptively advance next_run_at for a recurring job before execution.
+    """Preemptively claim a due job before execution.
 
     Call this BEFORE run_job() so that if the process crashes mid-execution,
-    the job won't re-fire on the next gateway restart.  This converts the
-    scheduler from at-least-once to at-most-once for recurring jobs — missing
-    one run is far better than firing dozens of times in a crash loop.
+    the same due record does not immediately re-fire on the next gateway
+    restart.
 
-    One-shot jobs are left unchanged so they can still retry on restart.
+    Semantics:
+      - recurring jobs (cron / interval): advance next_run_at to the next
+        future occurrence, preserving the existing at-most-once behaviour.
+      - one-shot no_agent jobs: claim the run by clearing next_run_at and
+        marking state=running before the side-effectful script executes.
+        This prevents self-restart / self-termination scripts from getting
+        stuck in a restart loop when the gateway dies before mark_job_run()
+        persists completion.
+      - other one-shot jobs: left unchanged so interactive/LLM one-shots keep
+        the old retry-on-restart behaviour.
 
-    Returns True if next_run_at was advanced, False otherwise.
+    Returns True if the job was pre-claimed, False otherwise.
     """
     with _jobs_file_lock:
         jobs = load_jobs()
         for job in jobs:
             if job["id"] == job_id:
                 kind = job.get("schedule", {}).get("kind")
-                if kind not in {"cron", "interval"}:
+                if kind in {"cron", "interval"}:
+                    now = _hermes_now().isoformat()
+                    new_next = compute_next_run(job["schedule"], now)
+                    if new_next and new_next != job.get("next_run_at"):
+                        job["next_run_at"] = new_next
+                        save_jobs(jobs)
+                        return True
                     return False
-                now = _hermes_now().isoformat()
-                new_next = compute_next_run(job["schedule"], now)
-                if new_next and new_next != job.get("next_run_at"):
-                    job["next_run_at"] = new_next
-                    save_jobs(jobs)
-                    return True
+
+                if kind == "once" and job.get("no_agent"):
+                    claimed_at = _hermes_now().isoformat()
+                    changed = False
+                    if job.get("next_run_at") is not None:
+                        job["next_run_at"] = None
+                        changed = True
+                    if job.get("state") != "paused":
+                        if job.get("state") != "running":
+                            job["state"] = "running"
+                            changed = True
+                        if job.get("claimed_at") != claimed_at:
+                            job["claimed_at"] = claimed_at
+                            changed = True
+                    if changed:
+                        save_jobs(jobs)
+                        return True
+                    return False
+
                 return False
         return False
 
@@ -966,6 +994,20 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
         if not next_run:
             schedule = job.get("schedule", {})
             kind = schedule.get("kind")
+
+            # One-shot no_agent jobs can be pre-claimed before the script runs
+            # so that side-effectful scripts (notably gateway restart helpers)
+            # don't loop forever if the host process dies before mark_job_run().
+            # Once claimed, do not "recover" them just because next_run_at is
+            # now blank — that blank field is intentional.
+            if (
+                kind == "once"
+                and job.get("no_agent")
+                and job.get("state") == "running"
+                and job.get("claimed_at")
+                and not job.get("last_run_at")
+            ):
+                continue
 
             # One-shot jobs use a small grace window via the dedicated helper.
             recovered_next = _recoverable_oneshot_run_at(

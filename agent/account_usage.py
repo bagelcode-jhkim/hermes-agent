@@ -2,6 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import subprocess
 from typing import Any, Optional
 
 import httpx
@@ -111,6 +115,202 @@ def render_account_usage_lines(snapshot: Optional[AccountUsageSnapshot], *, mark
     if snapshot.unavailable_reason:
         lines.append(f"Unavailable: {snapshot.unavailable_reason}")
     return lines
+
+
+_CODEXBAR_CONFIG_PATH = Path.home() / ".codexbar" / "config.json"
+_CODEXBAR_PROVIDER_ALIASES = {
+    "openai-codex": "codex",
+    "codex": "codex",
+    "anthropic": "claude",
+    "claude": "claude",
+    "gemini": "gemini",
+    "google": "gemini",
+    "google-ai": "gemini",
+    "google-ai-studio": "gemini",
+    "openrouter": "openrouter",
+}
+
+
+def _codexbar_enabled_provider_ids() -> set[str]:
+    try:
+        payload = json.loads(_CODEXBAR_CONFIG_PATH.read_text())
+    except Exception:
+        return set()
+    enabled: set[str] = set()
+    for item in payload.get("providers") or []:
+        if not isinstance(item, dict):
+            continue
+        provider_id = str(item.get("id") or "").strip().lower()
+        if provider_id and bool(item.get("enabled")):
+            enabled.add(provider_id)
+    return enabled
+
+
+def _resolve_codexbar_provider(provider: Optional[str]) -> Optional[str]:
+    normalized = str(provider or "").strip().lower()
+    if not normalized:
+        return None
+    return _CODEXBAR_PROVIDER_ALIASES.get(normalized)
+
+
+def _extract_json_array(text: str) -> list[dict[str, Any]]:
+    match = re.search(r"(\[\s*\{.*\}\s*\])", text or "", re.S)
+    if not match:
+        raise ValueError("No JSON array found in CodexBar output")
+    payload = json.loads(match.group(1))
+    if not isinstance(payload, list):
+        raise ValueError("CodexBar output was not a JSON list")
+    return payload
+
+
+def _codexbar_window_label(provider_id: str, key: str, window: dict[str, Any]) -> str:
+    minutes = window.get("windowMinutes")
+    if provider_id == "codex":
+        return {"primary": "Session", "secondary": "Weekly", "tertiary": "Additional"}.get(
+            key, key.title()
+        )
+    if provider_id == "claude":
+        if key == "primary" and minutes == 300:
+            return "Current session"
+        if key == "secondary" and minutes == 10080:
+            return "Current week"
+        if key == "tertiary" and minutes == 10080:
+            return "Additional week"
+    if provider_id == "gemini":
+        return {
+            "primary": "Primary quota",
+            "secondary": "Secondary quota",
+            "tertiary": "Tertiary quota",
+        }.get(key, key.title())
+    return key.title()
+
+
+def _append_codexbar_window(
+    windows: list[AccountUsageWindow], *, provider_id: str, key: str, window: Any
+) -> None:
+    if not isinstance(window, dict):
+        return
+    used = window.get("usedPercent")
+    if used is None:
+        return
+    detail = str(window.get("resetDescription") or "").strip() or None
+    windows.append(
+        AccountUsageWindow(
+            label=_codexbar_window_label(provider_id, key, window),
+            used_percent=float(used),
+            reset_at=_parse_dt(window.get("resetsAt")),
+            detail=detail,
+        )
+    )
+
+
+def _run_codexbar_usage(provider_id: str) -> Optional[AccountUsageSnapshot]:
+    if provider_id not in _codexbar_enabled_provider_ids():
+        return None
+    result = subprocess.run(
+        ["codexbar", "usage", "--provider", provider_id, "--json-only"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    payload = _extract_json_array(result.stdout or result.stderr or "")
+    item = next(
+        (entry for entry in payload if isinstance(entry, dict) and entry.get("provider") == provider_id),
+        None,
+    )
+    if not isinstance(item, dict) or item.get("error"):
+        return None
+    usage = item.get("usage") or {}
+    if not isinstance(usage, dict):
+        return None
+
+    windows: list[AccountUsageWindow] = []
+    for key in ("primary", "secondary", "tertiary"):
+        _append_codexbar_window(windows, provider_id=provider_id, key=key, window=usage.get(key))
+
+    details: list[str] = []
+    plan = _title_case_slug(usage.get("loginMethod"))
+
+    if provider_id == "claude":
+        for extra in usage.get("extraRateWindows") or []:
+            if not isinstance(extra, dict):
+                continue
+            title = str(extra.get("title") or extra.get("id") or "Additional").strip()
+            window = extra.get("window") or {}
+            used = window.get("usedPercent")
+            if used is None:
+                continue
+            windows.append(
+                AccountUsageWindow(
+                    label=title,
+                    used_percent=float(used),
+                    detail=f"{window.get('windowMinutes')}m window" if window.get("windowMinutes") else None,
+                )
+            )
+        provider_cost = usage.get("providerCost") or {}
+        used = provider_cost.get("used")
+        limit = provider_cost.get("limit")
+        currency = str(provider_cost.get("currencyCode") or "USD")
+        period = str(provider_cost.get("period") or "").strip()
+        if isinstance(used, (int, float)) and isinstance(limit, (int, float)):
+            suffix = f" {period}" if period else ""
+            details.append(f"Provider cost: ${float(used):.2f} / ${float(limit):.2f} {currency}{suffix}")
+    elif provider_id == "codex":
+        credits = item.get("credits") or {}
+        remaining = credits.get("remaining")
+        if isinstance(remaining, (int, float)):
+            details.append(f"Credits balance: ${float(remaining):.2f}")
+    elif provider_id == "openrouter":
+        plan = None
+        openrouter_usage = usage.get("openRouterUsage") or {}
+        balance = openrouter_usage.get("balance")
+        total_credits = openrouter_usage.get("totalCredits")
+        total_usage = openrouter_usage.get("totalUsage")
+        used_percent = openrouter_usage.get("usedPercent")
+        if isinstance(balance, (int, float)):
+            details.append(f"Credits balance: ${float(balance):.2f}")
+        if isinstance(total_credits, (int, float)) and isinstance(used_percent, (int, float)):
+            windows.append(
+                AccountUsageWindow(
+                    label="Credits balance",
+                    used_percent=float(used_percent),
+                    detail=f"${float(balance):.2f} remaining" if isinstance(balance, (int, float)) else None,
+                )
+            )
+        key_usage = openrouter_usage.get("keyUsage")
+        if isinstance(key_usage, (int, float)):
+            if isinstance(total_usage, (int, float)):
+                details.append(
+                    f"API key usage: ${float(key_usage):.2f} key • ${float(total_usage):.2f} total"
+                )
+            else:
+                details.append(f"API key usage: ${float(key_usage):.2f}")
+
+    fetched_at = _parse_dt(usage.get("updatedAt")) or _utc_now()
+    return AccountUsageSnapshot(
+        provider={
+            "codex": "openai-codex",
+            "claude": "anthropic",
+            "gemini": "gemini",
+            "openrouter": "openrouter",
+        }.get(provider_id, provider_id),
+        source=f"codexbar:{item.get('source') or 'unknown'}",
+        fetched_at=fetched_at,
+        plan=plan,
+        windows=tuple(windows),
+        details=tuple(details),
+    )
+
+
+def _fetch_codexbar_account_usage(provider: Optional[str]) -> Optional[AccountUsageSnapshot]:
+    provider_id = _resolve_codexbar_provider(provider)
+    if not provider_id:
+        return None
+    try:
+        return _run_codexbar_usage(provider_id)
+    except Exception:
+        return None
 
 
 def _resolve_codex_usage_url(base_url: str) -> str:
@@ -452,6 +652,9 @@ def fetch_account_usage(
     if normalized in {"", "auto", "custom"}:
         return None
     try:
+        codexbar_snapshot = _fetch_codexbar_account_usage(normalized)
+        if codexbar_snapshot:
+            return codexbar_snapshot
         if normalized == "openai-codex":
             return _fetch_codex_account_usage()
         if normalized == "anthropic":

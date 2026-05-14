@@ -1,0 +1,7 @@
+{
+  "base_state": "live",
+  "is_quarantined": false,
+  "reason_code": "fresh_live_receipt",
+  "suggested_action_class": "continue",
+  "projection_mismatch": false
+}

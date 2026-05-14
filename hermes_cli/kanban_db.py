@@ -868,6 +868,20 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
+-- Runtime quarantine overlay. This is intentionally separate from the
+-- primary task status: runtime classification answers "what does the
+-- evidence say is true right now?" while quarantine answers "what
+-- automatic actions are currently disallowed?". One active row per task.
+CREATE TABLE IF NOT EXISTS task_quarantines (
+    task_id         TEXT PRIMARY KEY,
+    run_id          INTEGER,
+    reason_code     TEXT NOT NULL,
+    clear_policy    TEXT NOT NULL DEFAULT 'manual_only',
+    entered_at      INTEGER NOT NULL,
+    released_at     INTEGER,
+    release_reason  TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant          ON tasks(tenant);
@@ -1102,6 +1116,20 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             _add_column_if_missing(
                 conn, "kanban_notify_subs", "notifier_profile", "notifier_profile TEXT"
             )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_quarantines (
+            task_id         TEXT PRIMARY KEY,
+            run_id          INTEGER,
+            reason_code     TEXT NOT NULL,
+            clear_policy    TEXT NOT NULL DEFAULT 'manual_only',
+            entered_at      INTEGER NOT NULL,
+            released_at     INTEGER,
+            release_reason  TEXT
+        )
+        """
+    )
 
     # One-shot backfill: any task that is 'running' before runs existed
     # had its claim_lock / claim_expires / worker_pid on the task row.
@@ -1685,6 +1713,104 @@ def list_events(conn: sqlite3.Connection, task_id: str) -> list[Event]:
             )
         )
     return out
+
+
+def get_task_quarantine(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
+    row = conn.execute(
+        "SELECT * FROM task_quarantines WHERE task_id = ? AND released_at IS NULL",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "task_id": row["task_id"],
+        "run_id": int(row["run_id"]) if row["run_id"] is not None else None,
+        "reason_code": row["reason_code"],
+        "clear_policy": row["clear_policy"],
+        "entered_at": int(row["entered_at"]),
+        "released_at": int(row["released_at"]) if row["released_at"] is not None else None,
+        "release_reason": row["release_reason"],
+    }
+
+
+def set_task_quarantine(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: Optional[int] = None,
+    reason_code: str,
+    clear_policy: str = "manual_only",
+    entered_at: Optional[int] = None,
+) -> bool:
+    if not reason_code or not str(reason_code).strip():
+        raise ValueError("reason_code is required")
+    if get_task(conn, task_id) is None:
+        return False
+    now = int(entered_at if entered_at is not None else time.time())
+    with write_txn(conn):
+        conn.execute(
+            """
+            INSERT INTO task_quarantines (
+                task_id, run_id, reason_code, clear_policy, entered_at, released_at, release_reason
+            ) VALUES (?, ?, ?, ?, ?, NULL, NULL)
+            ON CONFLICT(task_id) DO UPDATE SET
+                run_id = excluded.run_id,
+                reason_code = excluded.reason_code,
+                clear_policy = excluded.clear_policy,
+                entered_at = excluded.entered_at,
+                released_at = NULL,
+                release_reason = NULL
+            """,
+            (task_id, run_id, str(reason_code).strip(), clear_policy or "manual_only", now),
+        )
+        _append_event(
+            conn,
+            task_id,
+            "quarantined",
+            {
+                "run_id": run_id,
+                "reason_code": str(reason_code).strip(),
+                "clear_policy": clear_policy or "manual_only",
+            },
+            run_id=run_id,
+        )
+    return True
+
+
+def clear_task_quarantine(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    reason: Optional[str] = None,
+    cleared_at: Optional[int] = None,
+) -> bool:
+    now = int(cleared_at if cleared_at is not None else time.time())
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT run_id, reason_code, clear_policy FROM task_quarantines "
+            "WHERE task_id = ? AND released_at IS NULL",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        conn.execute(
+            "UPDATE task_quarantines SET released_at = ?, release_reason = ? "
+            "WHERE task_id = ? AND released_at IS NULL",
+            (now, reason, task_id),
+        )
+        _append_event(
+            conn,
+            task_id,
+            "quarantine_cleared",
+            {
+                "run_id": int(row["run_id"]) if row["run_id"] is not None else None,
+                "reason_code": row["reason_code"],
+                "clear_policy": row["clear_policy"],
+                "release_reason": reason,
+            },
+            run_id=(int(row["run_id"]) if row["run_id"] is not None else None),
+        )
+    return True
 
 
 def _append_event(
@@ -3090,6 +3216,18 @@ class DispatchResult:
     operator-actionable failure. Tracked separately so health telemetry
     can distinguish "real stuck" (nothing spawned but spawnable work
     available) from "correctly idle" (nothing spawnable in the queue)."""
+    skipped_quarantined: list[str] = field(default_factory=list)
+    """Ready task ids skipped because a quarantine overlay is active.
+    Deliberate control-plane hold: do not auto-spawn until released."""
+    auto_quarantined: list[str] = field(default_factory=list)
+    """Running task ids automatically placed under quarantine after repeated
+    watchdog observations of a risky runtime state."""
+    auto_quarantine_reason_codes: dict[str, int] = field(default_factory=dict)
+    """Reason-code histogram for auto-quarantines triggered during this tick."""
+    auto_quarantine_top_reason_code: Optional[str] = None
+    """Most frequent auto-quarantine reason code observed in this tick."""
+    auto_quarantine_top_reason_label: Optional[str] = None
+    """Humanized label for ``auto_quarantine_top_reason_code``."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -3825,9 +3963,10 @@ def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
     the warning still fires in degraded environments.
     """
     rows = conn.execute(
-        "SELECT DISTINCT assignee FROM tasks "
-        "WHERE status = 'ready' AND assignee IS NOT NULL "
-        "    AND claim_lock IS NULL"
+        "SELECT DISTINCT t.assignee FROM tasks t "
+        "LEFT JOIN task_quarantines q ON q.task_id = t.id AND q.released_at IS NULL "
+        "WHERE t.status = 'ready' AND t.assignee IS NOT NULL "
+        "    AND t.claim_lock IS NULL AND q.task_id IS NULL"
     ).fetchall()
     if not rows:
         return False
@@ -3926,6 +4065,49 @@ def dispatch_once(
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = recompute_ready(conn)
 
+    try:
+        import hermes_cli.runtime_watchdog as runtime_watchdog  # local import: avoids cycle
+    except Exception:
+        runtime_watchdog = None  # type: ignore[assignment]
+    if runtime_watchdog is not None:
+        running_rows = conn.execute(
+            "SELECT id FROM tasks WHERE status = 'running' AND current_run_id IS NOT NULL"
+        ).fetchall()
+        for row in running_rows:
+            try:
+                watchdog_result = runtime_watchdog.classify_task_runtime(conn, row["id"])
+            except Exception:
+                continue
+            try:
+                auto = runtime_watchdog.maybe_auto_quarantine_task_runtime(
+                    conn, row["id"], watchdog_result
+                )
+            except Exception:
+                auto = False
+            if auto:
+                result.auto_quarantined.append(row["id"])
+                try:
+                    overlay = get_task_quarantine(conn, row["id"])
+                except Exception:
+                    overlay = None
+                reason_code = None
+                if isinstance(overlay, dict):
+                    reason_code = overlay.get("reason_code")
+                if reason_code:
+                    key = str(reason_code)
+                    result.auto_quarantine_reason_codes[key] = (
+                        result.auto_quarantine_reason_codes.get(key, 0) + 1
+                    )
+        if result.auto_quarantine_reason_codes:
+            try:
+                top_code, top_label = runtime_watchdog.summarize_auto_quarantine_reason_counts(
+                    result.auto_quarantine_reason_codes
+                )
+            except Exception:
+                top_code, top_label = None, None
+            result.auto_quarantine_top_reason_code = top_code
+            result.auto_quarantine_top_reason_label = top_label
+
     # Count tasks already running so max_spawn enforces concurrency rather
     # than a per-tick spawn budget. See the docstring above for the full
     # rationale; the short version is that a 60-second tick interval with a
@@ -3942,10 +4124,18 @@ def dispatch_once(
         )
 
     ready_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
-        "WHERE status = 'ready' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
+        "SELECT t.id, t.assignee FROM tasks t "
+        "LEFT JOIN task_quarantines q ON q.task_id = t.id AND q.released_at IS NULL "
+        "WHERE t.status = 'ready' AND t.claim_lock IS NULL "
+        "  AND q.task_id IS NULL "
+        "ORDER BY t.priority DESC, t.created_at ASC"
     ).fetchall()
+    quarantined_ready_rows = conn.execute(
+        "SELECT t.id FROM tasks t "
+        "JOIN task_quarantines q ON q.task_id = t.id AND q.released_at IS NULL "
+        "WHERE t.status = 'ready' AND t.claim_lock IS NULL"
+    ).fetchall()
+    result.skipped_quarantined.extend([row["id"] for row in quarantined_ready_rows])
     spawned = 0
     for row in ready_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:

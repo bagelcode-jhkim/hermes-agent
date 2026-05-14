@@ -4704,10 +4704,27 @@ class GatewayRunner:
         interval = float(kanban_cfg.get("dispatch_interval_seconds", 60) or 60)
         interval = max(interval, 1.0)  # sanity floor — tighter than this is a footgun
 
-        # Read max_spawn config to limit concurrent kanban tasks
-        max_spawn = kanban_cfg.get("max_spawn", None)
-        if max_spawn is not None:
-            logger.info(f"kanban dispatcher: max_spawn={max_spawn}")
+        # Read max_spawn config to limit concurrent kanban tasks globally
+        # across all boards. Non-positive / invalid values mean "unbounded".
+        raw_max_spawn = kanban_cfg.get("max_spawn", None)
+        max_spawn = None
+        if raw_max_spawn is not None:
+            try:
+                parsed_max_spawn = int(raw_max_spawn)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "kanban dispatcher: invalid kanban.max_spawn=%r; treating as unbounded",
+                    raw_max_spawn,
+                )
+            else:
+                if parsed_max_spawn > 0:
+                    max_spawn = parsed_max_spawn
+                    logger.info("kanban dispatcher: global max_spawn=%d", max_spawn)
+                else:
+                    logger.info(
+                        "kanban dispatcher: kanban.max_spawn=%r -> unbounded",
+                        raw_max_spawn,
+                    )
 
         raw_failure_limit = kanban_cfg.get("failure_limit", _kb.DEFAULT_FAILURE_LIMIT)
         try:
@@ -4739,7 +4756,7 @@ class GatewayRunner:
         bad_ticks = 0
         last_warn_at = 0
 
-        def _tick_once_for_board(slug: str) -> "Optional[object]":
+        def _tick_once_for_board(slug: str, board_max_spawn: "Optional[int]") -> "Optional[object]":
             """Run one dispatch_once for a specific board.
 
             Runs in a worker thread via `asyncio.to_thread`. `board=slug`
@@ -4760,7 +4777,7 @@ class GatewayRunner:
                 return _kb.dispatch_once(
                     conn,
                     board=slug,
-                    max_spawn=max_spawn,
+                    max_spawn=board_max_spawn,
                     failure_limit=failure_limit,
                 )
             except Exception:
@@ -4772,6 +4789,33 @@ class GatewayRunner:
                         conn.close()
                     except Exception:
                         pass
+
+        def _global_running_count(boards: "list[dict]") -> int:
+            if max_spawn is None:
+                return 0
+            total = 0
+            for b in boards:
+                slug = b.get("slug") or _kb.DEFAULT_BOARD
+                conn = None
+                try:
+                    conn = _kb.connect(board=slug)
+                    total += int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
+                        ).fetchone()[0]
+                    )
+                except Exception:
+                    logger.exception(
+                        "kanban dispatcher: failed to count running tasks on board %s",
+                        slug,
+                    )
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            return total
 
         def _tick_once() -> "list[tuple[str, Optional[object]]]":
             """Run one dispatch_once per board. Returns (slug, result) pairs.
@@ -4785,9 +4829,20 @@ class GatewayRunner:
             except Exception:
                 boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
             out: list[tuple[str, "Optional[object]"]] = []
+            global_running = _global_running_count(boards)
+            spawned_this_tick = 0
             for b in boards:
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
-                out.append((slug, _tick_once_for_board(slug)))
+                board_max_spawn = max_spawn
+                if max_spawn is not None:
+                    board_max_spawn = max(max_spawn - global_running - spawned_this_tick, 0)
+                result = _tick_once_for_board(slug, board_max_spawn)
+                out.append((slug, result))
+                if result is not None:
+                    try:
+                        spawned_this_tick += len(getattr(result, "spawned", []) or [])
+                    except Exception:
+                        pass
             return out
 
         def _ready_nonempty() -> bool:

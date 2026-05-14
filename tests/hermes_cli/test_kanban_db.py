@@ -620,6 +620,162 @@ def test_dispatch_skips_nonspawnable_into_separate_bucket(kanban_home, monkeypat
     assert not res.spawned
 
 
+def test_dispatch_skips_quarantined_ready_tasks(kanban_home, all_assignees_spawnable):
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="held", assignee="alice")
+        ok = kb.set_task_quarantine(conn, t, reason_code="repeated_blind_probe")
+        assert ok is True
+        res = kb.dispatch_once(conn, dry_run=True)
+    assert t in res.skipped_quarantined
+    assert not res.spawned
+    with kb.connect() as conn:
+        assert kb.get_task(conn, t).status == "ready"
+        assert kb.get_task(conn, t).claim_lock is None
+
+
+def test_dispatch_auto_quarantines_after_repeated_probe_blind(
+    kanban_home, all_assignees_spawnable, monkeypatch
+):
+    from prototype.classify_runtime_state import ClassificationResult
+    import hermes_cli.runtime_watchdog as rw
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="running blind", assignee="alice")
+        claimed = kb.claim_task(conn, t)
+        assert claimed is not None
+
+        def fake_classify(_conn, task_id, **_kwargs):
+            assert task_id == t
+            return ClassificationResult(
+                run_id=str(claimed.current_run_id),
+                task_id=t,
+                base_state="probe_blind",
+                is_quarantined=False,
+                quarantine_reason_code=None,
+                reason_code="owner_probe_inconclusive",
+                suggested_action_class="reprobe",
+                projection_mismatch=False,
+                evaluated_at="2026-05-13T00:00:00Z",
+            )
+
+        monkeypatch.setattr(rw, "classify_task_runtime", fake_classify)
+
+        first = kb.dispatch_once(conn, dry_run=True)
+        assert first.auto_quarantined == []
+        assert kb.get_task_quarantine(conn, t) is None
+
+        second = kb.dispatch_once(conn, dry_run=True)
+        assert second.auto_quarantined == [t]
+        assert second.auto_quarantine_reason_codes == {"repeated_blind_probe": 1}
+        assert second.auto_quarantine_top_reason_code == "repeated_blind_probe"
+        assert second.auto_quarantine_top_reason_label == "repeated blind probe"
+        overlay = kb.get_task_quarantine(conn, t)
+        assert overlay is not None
+        assert overlay["reason_code"] == "repeated_blind_probe"
+
+        events = kb.list_events(conn, t)
+        observed = [e for e in events if e.kind == "watchdog_observed"]
+        assert len(observed) == 2
+        assert observed[-1].payload["base_state"] == "probe_blind"
+        assert observed[-1].payload["auto_quarantine_triggered"] is True
+
+
+def test_dispatch_auto_quarantines_after_repeated_zombie_active(
+    kanban_home, all_assignees_spawnable, monkeypatch
+):
+    from prototype.classify_runtime_state import ClassificationResult
+    import hermes_cli.runtime_watchdog as rw
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="running zombie", assignee="alice")
+        claimed = kb.claim_task(conn, t)
+        assert claimed is not None
+
+        def fake_classify(_conn, task_id, **_kwargs):
+            assert task_id == t
+            return ClassificationResult(
+                run_id=str(claimed.current_run_id),
+                task_id=t,
+                base_state="zombie_active",
+                is_quarantined=False,
+                quarantine_reason_code=None,
+                reason_code="owner_missing_claim_present",
+                suggested_action_class="reclaim_candidate",
+                projection_mismatch=False,
+                evaluated_at="2026-05-13T00:00:00Z",
+            )
+
+        monkeypatch.setattr(rw, "classify_task_runtime", fake_classify)
+
+        assert kb.dispatch_once(conn, dry_run=True).auto_quarantined == []
+        second = kb.dispatch_once(conn, dry_run=True)
+        assert second.auto_quarantined == [t]
+        overlay = kb.get_task_quarantine(conn, t)
+        assert overlay is not None
+        assert overlay["reason_code"] == "repeated_zombie_active"
+
+
+def test_dispatch_auto_quarantines_reclaim_recurrence_on_first_post_reclaim_tick(
+    kanban_home, all_assignees_spawnable, monkeypatch
+):
+    from prototype.classify_runtime_state import ClassificationResult
+    import hermes_cli.runtime_watchdog as rw
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="reclaimed blind again", assignee="alice")
+        claimed = kb.claim_task(conn, t)
+        assert claimed is not None
+
+        def fake_classify(_conn, task_id, **_kwargs):
+            current = kb.get_task(_conn, task_id)
+            return ClassificationResult(
+                run_id=str(current.current_run_id),
+                task_id=task_id,
+                base_state="probe_blind",
+                is_quarantined=False,
+                quarantine_reason_code=None,
+                reason_code="owner_probe_inconclusive",
+                suggested_action_class="reprobe",
+                projection_mismatch=False,
+                evaluated_at="2026-05-13T00:00:00Z",
+            )
+
+        monkeypatch.setattr(rw, "classify_task_runtime", fake_classify)
+
+        first = kb.dispatch_once(conn, dry_run=True)
+        assert first.auto_quarantined == []
+        assert kb.reclaim_task(conn, t, reason="operator watchdog reclaim") is True
+        assert kb.claim_task(conn, t) is not None
+
+        second = kb.dispatch_once(conn, dry_run=True)
+        assert second.auto_quarantined == [t]
+        assert second.auto_quarantine_reason_codes == {"reclaimed_then_probe_blind": 1}
+        assert second.auto_quarantine_top_reason_code == "reclaimed_then_probe_blind"
+        assert second.auto_quarantine_top_reason_label == "reclaim recurrence after blind probe"
+        overlay = kb.get_task_quarantine(conn, t)
+        assert overlay is not None
+        assert overlay["reason_code"] == "reclaimed_then_probe_blind"
+
+
+def test_has_spawnable_ready_false_when_only_quarantined_tasks(kanban_home, monkeypatch):
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="held", assignee="alice")
+        assert kb.set_task_quarantine(conn, t, reason_code="repeated_blind_probe") is True
+        assert kb.has_spawnable_ready(conn) is False
+
+
+def test_has_spawnable_ready_true_when_unquarantined_spawnable_task_present(kanban_home, monkeypatch):
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+    with kb.connect() as conn:
+        held = kb.create_task(conn, title="held", assignee="alice")
+        ready = kb.create_task(conn, title="ready", assignee="bob")
+        assert kb.set_task_quarantine(conn, held, reason_code="repeated_blind_probe") is True
+        assert kb.has_spawnable_ready(conn) is True
+
+
 def test_has_spawnable_ready_false_when_only_terminal_lanes(kanban_home, monkeypatch):
     """``has_spawnable_ready`` returns False when every ready task is
     assigned to a control-plane lane — used by gateway/CLI dispatchers
@@ -1330,6 +1486,42 @@ def test_migrate_add_optional_columns_tolerates_concurrent_migration(kanban_home
     # Running migration on an already-migrated schema must not raise.
     kb._migrate_add_optional_columns(conn)
     conn.close()
+
+
+def test_task_quarantine_overlay_round_trip(kanban_home):
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title="quarantine round trip", assignee="demo")
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+        run = kb.latest_run(conn, task_id)
+        assert run is not None
+
+        assert kb.get_task_quarantine(conn, task_id) is None
+        assert kb.set_task_quarantine(
+            conn,
+            task_id,
+            run_id=run.id,
+            reason_code="repeated_blind_probe",
+            clear_policy="manual_only",
+        ) is True
+
+        overlay = kb.get_task_quarantine(conn, task_id)
+        assert overlay is not None
+        assert overlay["task_id"] == task_id
+        assert overlay["run_id"] == run.id
+        assert overlay["reason_code"] == "repeated_blind_probe"
+        assert overlay["clear_policy"] == "manual_only"
+
+        events = kb.list_events(conn, task_id)
+        assert any(ev.kind == "quarantined" for ev in events)
+
+        assert kb.clear_task_quarantine(conn, task_id, reason="operator release") is True
+        assert kb.get_task_quarantine(conn, task_id) is None
+        events = kb.list_events(conn, task_id)
+        assert any(ev.kind == "quarantine_cleared" for ev in events)
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------

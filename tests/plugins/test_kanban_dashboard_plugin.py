@@ -76,6 +76,17 @@ def test_board_empty(client):
     assert data["tenants"] == []
     assert data["assignees"] == []
     assert data["latest_event_id"] == 0
+    assert data["runtime_guardrails"] == {
+        "active_quarantine_count": 0,
+        "auto_quarantined_active_count": 0,
+        "auto_quarantined_task_ids": [],
+        "recent_auto_quarantine_count": 0,
+        "reason_codes": {},
+        "reason_labels": {},
+        "top_reason_code": None,
+        "top_reason_label": None,
+        "latest_auto_quarantine_at": 0,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +208,174 @@ def test_task_detail_includes_links_and_events(client):
 def test_task_detail_404_on_unknown(client):
     r = client.get("/api/plugins/kanban/tasks/does-not-exist")
     assert r.status_code == 404
+
+
+def test_board_surfaces_watchdog_warning_summary(client, monkeypatch):
+    import hermes_cli.runtime_watchdog as rw
+
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "runtime zombie", "assignee": "demo"},
+    ).json()["task"]
+    task_id = task["id"]
+
+    with kb.connect() as conn:
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+        run = kb.latest_run(conn, task_id)
+        assert run is not None
+        conn.execute("UPDATE task_runs SET worker_pid = ? WHERE id = ?", (999999, run.id))
+        conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (999999, task_id))
+        conn.commit()
+
+    monkeypatch.setattr(
+        rw,
+        "_probe_owner",
+        lambda current_run: {"valid": False, "detail": "pid missing"},
+    )
+
+    board = client.get("/api/plugins/kanban/board").json()
+    running = next(c for c in board["columns"] if c["name"] == "running")
+    card = next(t for t in running["tasks"] if t["id"] == task_id)
+
+    assert card["warnings"]["highest_severity"] == "critical"
+    assert card["warnings"]["kinds"]["watchdog_zombie_active"] == 1
+    assert any(d["kind"] == "watchdog_zombie_active" for d in card["diagnostics"])
+
+
+def test_board_rollup_surfaces_auto_quarantine_summary(client, monkeypatch):
+    import hermes_cli.runtime_watchdog as rw
+
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "runtime board blind evidence", "assignee": "demo"},
+    ).json()["task"]
+    task_id = task["id"]
+
+    with kb.connect() as conn:
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+        run = kb.latest_run(conn, task_id)
+        assert run is not None
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn,
+                task_id,
+                "watchdog_observed",
+                {
+                    "base_state": "probe_blind",
+                    "prior_streak": 1,
+                    "reclaimed_recurrence": True,
+                    "auto_quarantine_triggered": True,
+                    "auto_quarantine_reason_code": "reclaimed_then_probe_blind",
+                },
+                run_id=run.id,
+            )
+        assert kb.set_task_quarantine(
+            conn,
+            task_id,
+            run_id=run.id,
+            reason_code="reclaimed_then_probe_blind",
+            clear_policy="manual_only",
+        ) is True
+
+    monkeypatch.setattr(
+        rw,
+        "_probe_owner",
+        lambda current_run: {"valid": None, "detail": "permission denied"},
+    )
+
+    board = client.get("/api/plugins/kanban/board").json()
+    rollup = board["runtime_guardrails"]
+    assert rollup["active_quarantine_count"] == 1
+    assert rollup["auto_quarantined_active_count"] == 1
+    assert rollup["recent_auto_quarantine_count"] >= 1
+    assert task_id in rollup["auto_quarantined_task_ids"]
+    assert rollup["reason_codes"]["reclaimed_then_probe_blind"] == 1
+    assert rollup["reason_labels"]["reclaimed_then_probe_blind"] == "reclaim recurrence after blind probe"
+    assert rollup["top_reason_code"] == "reclaimed_then_probe_blind"
+    assert rollup["top_reason_label"] == "reclaim recurrence after blind probe"
+
+
+def test_task_detail_surfaces_watchdog_diagnostic(client, monkeypatch):
+    import hermes_cli.runtime_watchdog as rw
+
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "runtime detail zombie", "assignee": "demo"},
+    ).json()["task"]
+    task_id = task["id"]
+
+    with kb.connect() as conn:
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+        run = kb.latest_run(conn, task_id)
+        assert run is not None
+        conn.execute("UPDATE task_runs SET worker_pid = ? WHERE id = ?", (999999, run.id))
+        conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (999999, task_id))
+        conn.commit()
+
+    monkeypatch.setattr(
+        rw,
+        "_probe_owner",
+        lambda current_run: {"valid": False, "detail": "pid missing"},
+    )
+
+    detail = client.get(f"/api/plugins/kanban/tasks/{task_id}").json()
+    kinds = [d["kind"] for d in detail["task"].get("diagnostics", [])]
+    assert "watchdog_zombie_active" in kinds
+    assert detail["task"]["warnings"]["highest_severity"] == "critical"
+
+
+def test_task_detail_surfaces_auto_quarantine_evidence(client, monkeypatch):
+    import hermes_cli.runtime_watchdog as rw
+
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "runtime detail blind evidence", "assignee": "demo"},
+    ).json()["task"]
+    task_id = task["id"]
+
+    with kb.connect() as conn:
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+        run = kb.latest_run(conn, task_id)
+        assert run is not None
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn,
+                task_id,
+                "watchdog_observed",
+                {
+                    "base_state": "probe_blind",
+                    "prior_streak": 1,
+                    "reclaimed_recurrence": True,
+                    "auto_quarantine_triggered": True,
+                    "auto_quarantine_reason_code": "reclaimed_then_probe_blind",
+                },
+                run_id=run.id,
+            )
+        assert kb.set_task_quarantine(
+            conn,
+            task_id,
+            run_id=run.id,
+            reason_code="reclaimed_then_probe_blind",
+            clear_policy="manual_only",
+        ) is True
+
+    monkeypatch.setattr(
+        rw,
+        "_probe_owner",
+        lambda current_run: {"valid": None, "detail": "permission denied"},
+    )
+
+    detail = client.get(f"/api/plugins/kanban/tasks/{task_id}").json()
+    diag = next(d for d in detail["task"].get("diagnostics", []) if d["kind"] == "watchdog_probe_blind")
+    assert diag["data"]["prior_streak"] == 1
+    assert diag["data"]["reclaimed_recurrence"] is True
+    assert diag["data"]["auto_quarantine_triggered"] is True
+    assert diag["data"]["auto_quarantine_reason_code"] == "reclaimed_then_probe_blind"
+    assert detail["task"]["warnings"]["highest_severity"] == "error"
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +589,26 @@ def test_dispatch_dry_run(client):
     body = r.json()
     # DispatchResult is serialized as a dataclass dict.
     assert isinstance(body, dict)
+
+
+def test_dispatch_endpoint_surfaces_auto_quarantine_tick_summary(client, monkeypatch):
+    monkeypatch.setattr(
+        kb,
+        "dispatch_once",
+        lambda conn, dry_run=False, max_spawn=8, board=None: kb.DispatchResult(
+            auto_quarantined=["t_demo"],
+            auto_quarantine_reason_codes={"reclaimed_then_probe_blind": 1},
+            auto_quarantine_top_reason_code="reclaimed_then_probe_blind",
+            auto_quarantine_top_reason_label="reclaim recurrence after blind probe",
+        ),
+    )
+    r = client.post("/api/plugins/kanban/dispatch?dry_run=false&max=4")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["auto_quarantined"] == ["t_demo"]
+    assert body["auto_quarantine_reason_codes"] == {"reclaimed_then_probe_blind": 1}
+    assert body["auto_quarantine_top_reason_code"] == "reclaimed_then_probe_blind"
+    assert body["auto_quarantine_top_reason_label"] == "reclaim recurrence after blind probe"
 
 
 # ---------------------------------------------------------------------------
@@ -1573,6 +1772,156 @@ def test_diagnostics_endpoint_severity_filter(client):
     assert data["diagnostics"][0]["task_id"] == p2
 
 
+def test_diagnostics_endpoint_watchdog_probe_blind_offers_refresh_action(client, monkeypatch):
+    import hermes_cli.runtime_watchdog as rw
+
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "runtime blind diag", "assignee": "demo"},
+    ).json()["task"]
+    task_id = task["id"]
+
+    with kb.connect() as conn:
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+
+    monkeypatch.setattr(
+        rw,
+        "_probe_owner",
+        lambda current_run: {"valid": None, "detail": "permission denied"},
+    )
+
+    r = client.get("/api/plugins/kanban/diagnostics")
+    assert r.status_code == 200
+    row = next(x for x in r.json()["diagnostics"] if x["task_id"] == task_id)
+    diag = next(d for d in row["diagnostics"] if d["kind"] == "watchdog_probe_blind")
+    actions = [a for a in diag["actions"] if a["kind"] == "watchdog_refresh"]
+    assert len(actions) == 1
+
+
+def test_watchdog_endpoint_returns_current_classification(client, monkeypatch):
+    import hermes_cli.runtime_watchdog as rw
+
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "runtime reprobe", "assignee": "demo"},
+    ).json()["task"]
+    task_id = task["id"]
+
+    with kb.connect() as conn:
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+
+    monkeypatch.setattr(
+        rw,
+        "_probe_owner",
+        lambda current_run: {"valid": None, "detail": "permission denied"},
+    )
+
+    r = client.post(f"/api/plugins/kanban/tasks/{task_id}/watchdog")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["ok"] is True
+    assert data["task_id"] == task_id
+    assert data["classification"]["base_state"] == "probe_blind"
+
+
+def test_quarantine_endpoint_round_trip(client, monkeypatch):
+    import hermes_cli.runtime_watchdog as rw
+
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "runtime quarantine", "assignee": "demo"},
+    ).json()["task"]
+    task_id = task["id"]
+
+    with kb.connect() as conn:
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+        run = kb.latest_run(conn, task_id)
+        assert run is not None
+        run_id = run.id
+
+    monkeypatch.setattr(
+        rw,
+        "_probe_owner",
+        lambda current_run: {"valid": None, "detail": "permission denied"},
+    )
+
+    hold = client.post(
+        f"/api/plugins/kanban/tasks/{task_id}/quarantine",
+        json={"reason_code": "repeated_blind_probe", "run_id": run_id},
+    )
+    assert hold.status_code == 200, hold.text
+    assert hold.json()["ok"] is True
+
+    watch = client.post(f"/api/plugins/kanban/tasks/{task_id}/watchdog")
+    assert watch.status_code == 200
+    assert watch.json()["classification"]["is_quarantined"] is True
+
+    release = client.post(
+        f"/api/plugins/kanban/tasks/{task_id}/quarantine/release",
+        json={"reason": "operator release"},
+    )
+    assert release.status_code == 200, release.text
+    assert release.json()["ok"] is True
+
+    watch2 = client.post(f"/api/plugins/kanban/tasks/{task_id}/watchdog")
+    assert watch2.status_code == 200
+    assert watch2.json()["classification"]["is_quarantined"] is False
+
+
+def test_reclaim_closes_watchdog_zombie_loop(client, monkeypatch):
+    import hermes_cli.runtime_watchdog as rw
+
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "runtime zombie close", "assignee": "demo"},
+    ).json()["task"]
+    task_id = task["id"]
+
+    with kb.connect() as conn:
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+        run = kb.latest_run(conn, task_id)
+        assert run is not None
+        conn.execute("UPDATE task_runs SET worker_pid = ? WHERE id = ?", (999999, run.id))
+        conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (999999, task_id))
+        conn.commit()
+
+    monkeypatch.setattr(
+        rw,
+        "_probe_owner",
+        lambda current_run: {"valid": False, "detail": "pid missing"},
+    )
+
+    before = client.get("/api/plugins/kanban/diagnostics")
+    assert before.status_code == 200
+    before_row = next(x for x in before.json()["diagnostics"] if x["task_id"] == task_id)
+    before_kinds = [d["kind"] for d in before_row["diagnostics"]]
+    assert "watchdog_zombie_active" in before_kinds
+
+    reclaim = client.post(
+        f"/api/plugins/kanban/tasks/{task_id}/reclaim",
+        json={"reason": "watchdog closure"},
+    )
+    assert reclaim.status_code == 200, reclaim.text
+
+    after = client.get("/api/plugins/kanban/diagnostics")
+    assert after.status_code == 200
+    rows = [x for x in after.json()["diagnostics"] if x["task_id"] == task_id]
+    if rows:
+        after_kinds = [d["kind"] for d in rows[0]["diagnostics"]]
+        assert "watchdog_zombie_active" not in after_kinds
+
+    board = client.get("/api/plugins/kanban/board").json()
+    cards = [x for col in board["columns"] for x in col["tasks"] if x["id"] == task_id]
+    assert len(cards) == 1
+    assert cards[0]["status"] == "ready"
+    warning_kinds = ((cards[0].get("warnings") or {}).get("kinds") or {})
+    assert "watchdog_zombie_active" not in warning_kinds
+
+
 def test_board_exposes_diagnostics_list_and_summary(client):
     """/board should attach both the full diagnostics list AND the
     compact warnings summary (with highest_severity) on each task
@@ -1794,3 +2143,43 @@ def test_dashboard_failed_card_highlight_class_exists():
     assert "hermes-kanban-card--failed" in js
     assert "hermes-kanban-card--failed" in css
     assert "failedIds" in js
+
+
+def test_dashboard_bundle_supports_watchdog_refresh_action():
+    repo_root = Path(__file__).resolve().parents[2]
+    dist = (repo_root / "plugins/kanban/dashboard/dist/index.js").read_text(encoding="utf-8")
+    assert 'action.kind === "watchdog_refresh"' in dist
+
+
+def test_dashboard_bundle_supports_quarantine_actions():
+    repo_root = Path(__file__).resolve().parents[2]
+    dist = (repo_root / "plugins/kanban/dashboard/dist/index.js").read_text(encoding="utf-8")
+    assert 'action.kind === "quarantine_set"' in dist
+    assert 'action.kind === "quarantine_release"' in dist
+
+    assert '/watchdog`' in dist or '"/watchdog"' in dist
+
+
+def test_dashboard_bundle_surfaces_runtime_guardrails_summary_chip():
+    repo_root = Path(__file__).resolve().parents[2]
+    dist = (repo_root / "plugins/kanban/dashboard/dist/index.js").read_text(encoding="utf-8")
+    assert "function RuntimeGuardrailsSummary" in dist
+    assert "props.board && props.board.runtime_guardrails" in dist
+    assert "Auto-quarantine" in dist
+    assert "recent auto-holds" in dist
+    assert "reason_codes" in dist
+    assert "top_reason_label" in dist
+
+
+def test_dashboard_toolbar_renders_runtime_guardrails_summary_chip():
+    repo_root = Path(__file__).resolve().parents[2]
+    dist = (repo_root / "plugins/kanban/dashboard/dist/index.js").read_text(encoding="utf-8")
+    assert "h(RuntimeGuardrailsSummary, { board: props.board })" in dist
+
+
+def test_dashboard_bundle_surfaces_dispatch_tick_summary_notice():
+    repo_root = Path(__file__).resolve().parents[2]
+    dist = (repo_root / "plugins/kanban/dashboard/dist/index.js").read_text(encoding="utf-8")
+    assert "function formatDispatchSummary" in dist
+    assert "setNotice(formatDispatchSummary(res));" in dist
+    assert "text-muted-foreground px-2" in dist

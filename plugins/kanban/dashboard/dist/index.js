@@ -429,6 +429,7 @@
     const [config, setConfig] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
+    const [notice, setNotice] = useState(null);
 
     const [tenantFilter, setTenantFilter] = useState("");
     const [assigneeFilter, setAssigneeFilter] = useState("");
@@ -922,7 +923,10 @@
           search, setSearch,
           onNudgeDispatch: function () {
             SDK.fetchJSON(withBoard(`${API}/dispatch?max=8`, board), { method: "POST" })
-              .then(loadBoard)
+              .then(function (res) {
+                setNotice(formatDispatchSummary(res));
+                return loadBoard();
+              })
               .catch(function (e) { setError(String(e.message || e)); });
           },
           onRefresh: loadBoard,
@@ -935,6 +939,7 @@
           onSelectAllVisible: selectAllVisible,
         }) : null,
         error ? h("div", { className: "text-xs text-destructive px-2" }, error) : null,
+        notice ? h("div", { className: "text-xs text-muted-foreground px-2" }, notice) : null,
         h(BoardColumns, {
           board: filteredBoard,
           laneByProfile,
@@ -1090,6 +1095,9 @@
   //   reassign  → POST /tasks/:id/reassign (with profile picker)
   //   unblock   → PATCH /tasks/:id  body: {status: "ready"}
   //   comment   → scroll to the comment input at the bottom of the drawer
+  //   watchdog_refresh → POST /tasks/:id/watchdog then refresh board truth
+  //   quarantine_set → POST /tasks/:id/quarantine
+  //   quarantine_release → POST /tasks/:id/quarantine/release
   //   cli_hint  → copy payload.command to clipboard
   //   open_docs → open payload.url in a new tab
   // Unknown kinds are rendered as a disabled informational row so the
@@ -1105,7 +1113,8 @@
       action.suggested ? "hermes-kanban-diag-action-btn--suggested" : "",
     );
     if (action.kind === "reclaim" || action.kind === "reassign" ||
-        action.kind === "unblock") {
+        action.kind === "unblock" || action.kind === "watchdog_refresh" ||
+        action.kind === "quarantine_set" || action.kind === "quarantine_release") {
       return h("button", {
         className: cls,
         disabled: busy || (extra && extra.disabled),
@@ -1193,6 +1202,58 @@
           if (onRefresh) onRefresh();
         }).catch(function (err) {
           setMsg({ ok: false, text: tx(t, "unblockFailed", "Unblock failed: ") + (err.message || err) });
+        }).then(function () { setBusy(false); });
+        return;
+      }
+      if (action.kind === "watchdog_refresh") {
+        setBusy(true); setMsg(null);
+        const url = withBoard(`${API}/tasks/${encodeURIComponent(task.id)}/watchdog`, boardSlug);
+        SDK.fetchJSON(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+        }).then(function (resp) {
+          const state = resp && resp.classification && resp.classification.base_state;
+          setMsg({ ok: true, text: tx(t, "watchdogRefreshed",
+            "Watchdog refreshed for {id}{suffix}.",
+            { id: task.id, suffix: state ? ` (${state})` : "" }) });
+          if (onRefresh) onRefresh();
+        }).catch(function (err) {
+          setMsg({ ok: false, text: tx(t, "watchdogRefreshFailed", "Watchdog refresh failed: ") + (err.message || err) });
+        }).then(function () { setBusy(false); });
+        return;
+      }
+      if (action.kind === "quarantine_set") {
+        setBusy(true); setMsg(null);
+        const url = withBoard(`${API}/tasks/${encodeURIComponent(task.id)}/quarantine`, boardSlug);
+        const body = {
+          reason_code: (action.payload && action.payload.reason_code) || `runtime_${diag.kind}`,
+          run_id: diag.run_id || null,
+          clear_policy: "manual_only",
+        };
+        SDK.fetchJSON(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }).then(function () {
+          setMsg({ ok: true, text: tx(t, "quarantineSet", "Quarantined {id}.", { id: task.id }) });
+          if (onRefresh) onRefresh();
+        }).catch(function (err) {
+          setMsg({ ok: false, text: tx(t, "quarantineSetFailed", "Quarantine failed: ") + (err.message || err) });
+        }).then(function () { setBusy(false); });
+        return;
+      }
+      if (action.kind === "quarantine_release") {
+        setBusy(true); setMsg(null);
+        const url = withBoard(`${API}/tasks/${encodeURIComponent(task.id)}/quarantine/release`, boardSlug);
+        SDK.fetchJSON(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: `operator release for ${diag.kind}` }),
+        }).then(function () {
+          setMsg({ ok: true, text: tx(t, "quarantineReleased", "Released quarantine for {id}.", { id: task.id }) });
+          if (onRefresh) onRefresh();
+        }).catch(function (err) {
+          setMsg({ ok: false, text: tx(t, "quarantineReleaseFailed", "Quarantine release failed: ") + (err.message || err) });
         }).then(function () { setBusy(false); });
         return;
       }
@@ -1873,6 +1934,45 @@
   // Toolbar
   // -------------------------------------------------------------------------
 
+  function formatDispatchSummary(result) {
+    if (!result || typeof result !== "object") return "Dispatcher nudged.";
+    const spawned = Array.isArray(result.spawned) ? result.spawned.length : 0;
+    const reclaimed = Number(result.reclaimed || 0);
+    const autoHeld = Array.isArray(result.auto_quarantined) ? result.auto_quarantined.length : 0;
+    const skippedHeld = Array.isArray(result.skipped_quarantined) ? result.skipped_quarantined.length : 0;
+    const topReasonLabel = result.auto_quarantine_top_reason_label || result.auto_quarantine_top_reason_code || null;
+    const parts = [];
+    if (spawned) parts.push(`${spawned} spawned`);
+    if (reclaimed) parts.push(`${reclaimed} reclaimed`);
+    if (autoHeld) parts.push(`${autoHeld} auto-held`);
+    if (skippedHeld) parts.push(`${skippedHeld} held-ready skipped`);
+    if (topReasonLabel) parts.push(`top reason: ${topReasonLabel}`);
+    return parts.length > 0 ? `Dispatcher: ${parts.join(" · ")}` : "Dispatcher nudged. No operator-visible changes this tick.";
+  }
+
+  function RuntimeGuardrailsSummary(props) {
+    const { t } = useI18n();
+    const rg = props.board && props.board.runtime_guardrails;
+    if (!rg) return null;
+    const active = Number(rg.active_quarantine_count || 0);
+    const autoActive = Number(rg.auto_quarantined_active_count || 0);
+    const recent = Number(rg.recent_auto_quarantine_count || 0);
+    const reasons = rg.reason_codes || {};
+    const topReason = rg.top_reason_label || rg.top_reason_code || Object.keys(reasons).sort(function (a, b) {
+      return (reasons[b] || 0) - (reasons[a] || 0);
+    })[0] || null;
+    if (active === 0 && recent === 0) return null;
+    return h("div", {
+      className: "flex flex-wrap items-center gap-2 rounded-md border px-2 py-1 text-xs",
+      title: "Runtime guardrails summary from quarantine overlay + watchdog observations.",
+    },
+      h("span", { className: "font-medium" }, tx(t, "autoQuarantine", "Auto-quarantine")),
+      h("span", { className: "rounded border px-2 py-0.5" }, `${autoActive}/${active} active holds`),
+      h("span", { className: "rounded border px-2 py-0.5" }, `${recent} recent auto-holds`),
+      topReason ? h("span", { className: "rounded border px-2 py-0.5" }, `top: ${topReason}`) : null,
+    );
+  }
+
   function BoardToolbar(props) {
     const { t } = useI18n();
     const tenants = (props.board && props.board.tenants) || [];
@@ -1932,6 +2032,7 @@
         }),
         tx(t, "lanesByProfile", "Lanes by profile"),
       ),
+      h(RuntimeGuardrailsSummary, { board: props.board }),
       h("div", { className: "flex-1" }),
       h(Button, {
         onClick: props.onNudgeDispatch,

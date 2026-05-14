@@ -347,6 +347,41 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="Human-readable reason (recorded on the reclaimed event)",
     )
 
+    p_quarantine = sub.add_parser(
+        "quarantine",
+        help="Persist a quarantine overlay for one task",
+    )
+    p_quarantine.add_argument("task_id")
+    p_quarantine.add_argument(
+        "--reason-code",
+        required=True,
+        help="Machine-readable reason for the quarantine overlay",
+    )
+    p_quarantine.add_argument(
+        "--run-id",
+        type=int,
+        default=None,
+        help="Optional run id associated with the quarantine entry",
+    )
+    p_quarantine.add_argument(
+        "--clear-policy",
+        default="manual_only",
+        help="Clear policy stored on the overlay (default: manual_only)",
+    )
+    p_quarantine.add_argument("--json", action="store_true")
+
+    p_quarantine_release = sub.add_parser(
+        "quarantine-release",
+        help="Release a persisted quarantine overlay for one task",
+    )
+    p_quarantine_release.add_argument("task_id")
+    p_quarantine_release.add_argument(
+        "--reason",
+        default=None,
+        help="Human-readable reason for releasing the quarantine overlay",
+    )
+    p_quarantine_release.add_argument("--json", action="store_true")
+
     # --- diagnostics (board-wide health) ---
     p_diag = sub.add_parser(
         "diagnostics",
@@ -558,6 +593,14 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_hb.add_argument("--note", default=None,
                       help="Optional short note attached to the heartbeat event")
 
+    # --- watchdog ---
+    p_watchdog = sub.add_parser(
+        "watchdog",
+        help="Classify one task's live runtime state from kanban evidence",
+    )
+    p_watchdog.add_argument("task_id")
+    p_watchdog.add_argument("--json", action="store_true")
+
     # --- assignees ---
     p_asg = sub.add_parser(
         "assignees",
@@ -752,6 +795,8 @@ def kanban_command(args: argparse.Namespace) -> int:
         "assign":   _cmd_assign,
         "reclaim":  _cmd_reclaim,
         "reassign": _cmd_reassign,
+        "quarantine": _cmd_quarantine,
+        "quarantine-release": _cmd_quarantine_release,
         "diagnostics": _cmd_diagnostics,
         "diag":     _cmd_diagnostics,
         "link":     _cmd_link,
@@ -771,6 +816,7 @@ def kanban_command(args: argparse.Namespace) -> int:
         "log":      _cmd_log,
         "runs":     _cmd_runs,
         "heartbeat": _cmd_heartbeat,
+        "watchdog": _cmd_watchdog,
         "assignees": _cmd_assignees,
         "notify-subscribe":   _cmd_notify_subscribe,
         "notify-list":        _cmd_notify_list,
@@ -1061,6 +1107,18 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
         print(f"cannot heartbeat {args.task_id} (not running?)", file=sys.stderr)
         return 1
     print(f"Heartbeat recorded for {args.task_id}")
+    return 0
+
+
+def _cmd_watchdog(args: argparse.Namespace) -> int:
+    from hermes_cli.runtime_watchdog import classify_task_runtime, format_watchdog_summary
+
+    with kb.connect() as conn:
+        result = classify_task_runtime(conn, args.task_id)
+    if getattr(args, "json", False):
+        print(json.dumps(result.to_dict(), ensure_ascii=False))
+    else:
+        print(format_watchdog_summary(result))
     return 0
 
 
@@ -1388,6 +1446,43 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_quarantine(args: argparse.Namespace) -> int:
+    with kb.connect() as conn:
+        ok = kb.set_task_quarantine(
+            conn,
+            args.task_id,
+            run_id=getattr(args, "run_id", None),
+            reason_code=getattr(args, "reason_code", None),
+            clear_policy=getattr(args, "clear_policy", None) or "manual_only",
+        )
+        overlay = kb.get_task_quarantine(conn, args.task_id)
+    if not ok or overlay is None:
+        print(f"cannot quarantine {args.task_id} (unknown id)", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "task_id": args.task_id, "quarantine": overlay}, ensure_ascii=False))
+    else:
+        print(f"Quarantined {args.task_id} ({overlay['reason_code']})")
+    return 0
+
+
+def _cmd_quarantine_release(args: argparse.Namespace) -> int:
+    with kb.connect() as conn:
+        ok = kb.clear_task_quarantine(
+            conn,
+            args.task_id,
+            reason=getattr(args, "reason", None),
+        )
+    if not ok:
+        print(f"cannot release quarantine for {args.task_id} (not quarantined or unknown id)", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "task_id": args.task_id}, ensure_ascii=False))
+    else:
+        print(f"Released quarantine for {args.task_id}")
+    return 0
+
+
 def _cmd_diagnostics(args: argparse.Namespace) -> int:
     """List active diagnostics on the board. Wraps the same rule engine
     the dashboard uses, so CLI output matches what the UI shows.
@@ -1402,7 +1497,8 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                 print(f"no such task: {args.task}", file=sys.stderr)
                 return 1
             diags_by_task = {
-                args.task: kd.compute_task_diagnostics(
+                args.task: kd.compute_task_diagnostics_with_runtime(
+                    conn,
                     task,
                     kb.list_events(conn, args.task),
                     kb.list_runs(conn, args.task),
@@ -1433,7 +1529,12 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                 diags_by_task = {}
                 for r in rows:
                     tid = r["id"]
-                    dl = kd.compute_task_diagnostics(r, ev_by.get(tid, []), run_by.get(tid, []))
+                    dl = kd.compute_task_diagnostics_with_runtime(
+                        conn,
+                        r,
+                        ev_by.get(tid, []),
+                        run_by.get(tid, []),
+                    )
                     if dl:
                         diags_by_task[tid] = dl
 

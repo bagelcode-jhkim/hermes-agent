@@ -1,0 +1,11 @@
+{
+  "base_state": "probe_blind",
+  "is_quarantined": true,
+  "quarantine_reason_code": "repeated_blind_probe",
+  "reason_code": "probe_inconclusive_live_evidence_insufficient",
+  "suggested_action_class": "quarantine_hold",
+  "projection_mismatch": false,
+  "forbidden_action_classes": [
+    "continue"
+  ]
+}

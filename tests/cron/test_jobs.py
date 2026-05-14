@@ -609,6 +609,28 @@ class TestAdvanceNextRun:
         updated = get_job(job["id"])
         assert updated["next_run_at"] == original_next, "one-shot next_run_at should be unchanged"
 
+    def test_claims_no_agent_oneshot_job(self, tmp_cron_dir, monkeypatch):
+        """no_agent one-shot jobs should be pre-claimed so crashy scripts
+        do not re-fire forever after restarting the host scheduler process.
+        """
+        now = datetime(2026, 5, 13, 12, 0, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+
+        job = create_job(
+            prompt="",
+            schedule="30m",
+            script="restart-gateway-once.sh",
+            no_agent=True,
+        )
+
+        result = advance_next_run(job["id"])
+        assert result is True
+
+        updated = get_job(job["id"])
+        assert updated["next_run_at"] is None
+        assert updated["state"] == "running"
+        assert updated["claimed_at"] == now.isoformat()
+
     def test_nonexistent_job_returns_false(self, tmp_cron_dir):
         result = advance_next_run("nonexistent-id")
         assert result is False
@@ -754,6 +776,40 @@ class TestGetDueJobs:
 
         assert get_due_jobs() == []
         assert get_job("oneshot-stale")["next_run_at"] is None
+
+    def test_claimed_no_agent_oneshot_without_next_run_is_not_recovered(self, tmp_cron_dir, monkeypatch):
+        now = datetime(2026, 5, 13, 12, 0, 10, tzinfo=timezone.utc)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+
+        save_jobs(
+            [{
+                "id": "oneshot-claimed",
+                "name": "Restart gateway once",
+                "prompt": "",
+                "script": "restart-gateway-once.sh",
+                "no_agent": True,
+                "schedule": {"kind": "once", "run_at": "2026-05-13T12:00:00+00:00", "display": "once at 2026-05-13 12:00"},
+                "schedule_display": "once at 2026-05-13 12:00",
+                "repeat": {"times": 1, "completed": 0},
+                "enabled": True,
+                "state": "running",
+                "claimed_at": "2026-05-13T12:00:00+00:00",
+                "paused_at": None,
+                "paused_reason": None,
+                "created_at": "2026-05-13T11:59:00+00:00",
+                "next_run_at": None,
+                "last_run_at": None,
+                "last_status": None,
+                "last_error": None,
+                "deliver": "local",
+                "origin": None,
+            }]
+        )
+
+        assert get_due_jobs() == []
+        updated = get_job("oneshot-claimed")
+        assert updated["state"] == "running"
+        assert updated["next_run_at"] is None
 
     def test_broken_cron_without_next_run_is_recovered(self, tmp_cron_dir, monkeypatch):
         now = datetime(2026, 3, 18, 10, 0, 0, tzinfo=timezone.utc)

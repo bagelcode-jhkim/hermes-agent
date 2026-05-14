@@ -1,0 +1,15 @@
+{
+  "base_state": "zombie_active",
+  "is_quarantined": false,
+  "reason_code": "active_claim_without_live_runtime_evidence",
+  "suggested_action_class": "clear_active",
+  "allowed_action_classes": [
+    "clear_active",
+    "reclaim_candidate",
+    "reopen_candidate"
+  ],
+  "forbidden_action_classes": [
+    "continue",
+    "reprobe"
+  ]
+}

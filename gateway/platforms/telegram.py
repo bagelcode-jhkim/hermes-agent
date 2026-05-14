@@ -2522,8 +2522,10 @@ class TelegramAdapter(BasePlatformAdapter):
 
         if action == "todo":
             priority = "P1" if any(mark in lowered for mark in ("p0", "urgent", "바로", "즉시", "critical")) else "P2"
+            source_key = f"telegram:{base.get('chat_id') or ''}:{base.get('thread_id') or ''}:{base.get('message_id') or ''}".rstrip(":")
             base.update({
                 "recommended_targets": ["cortex_todo", "kanban_candidate"],
+                "source_key": source_key,
                 "todo": {
                     "project": "hermes",
                     "category": "dev",
@@ -2545,6 +2547,7 @@ class TelegramAdapter(BasePlatformAdapter):
             recommended_targets.append("brain_sync_wiki_candidate")
         base.update({
             "recommended_targets": recommended_targets,
+            "source_key": f"telegram:{base.get('chat_id') or ''}:{base.get('thread_id') or ''}:{base.get('message_id') or ''}".rstrip(":"),
             "memory": {
                 "project": "hermes",
                 "type": memory_type,

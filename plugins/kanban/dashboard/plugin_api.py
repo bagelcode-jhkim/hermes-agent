@@ -49,6 +49,10 @@ from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconn
 from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
+from hermes_cli.runtime_watchdog import (
+    humanize_auto_quarantine_reason,
+    summarize_auto_quarantine_reason_counts,
+)
 
 log = logging.getLogger(__name__)
 
@@ -266,7 +270,8 @@ def _compute_task_diagnostics(
     out: dict[str, list[dict]] = {}
     for r in rows:
         tid = r["id"]
-        diags = kd.compute_task_diagnostics(
+        diags = kd.compute_task_diagnostics_with_runtime(
+            conn,
             r,
             events_by_task.get(tid, []),
             runs_by_task.get(tid, []),
@@ -312,6 +317,84 @@ def _warnings_summary_from_diagnostics(
         "kinds": kinds,
         "latest_at": latest,
         "highest_severity": highest_sev,
+    }
+
+
+def _runtime_guardrails_rollup(
+    conn: sqlite3.Connection,
+    diagnostics_per_task: dict[str, list[dict]],
+    *,
+    task_ids: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    task_ids = list(task_ids or [])
+    if not task_ids:
+        return {
+            "active_quarantine_count": 0,
+            "auto_quarantined_active_count": 0,
+            "auto_quarantined_task_ids": [],
+            "recent_auto_quarantine_count": 0,
+            "reason_codes": {},
+            "reason_labels": {},
+            "top_reason_code": None,
+            "top_reason_label": None,
+            "latest_auto_quarantine_at": 0,
+        }
+    placeholders = ",".join(["?"] * len(task_ids))
+    reason_codes: dict[str, int] = {}
+    auto_task_ids: set[str] = set()
+    latest_auto_quarantine_at = 0
+    recent_auto_quarantine_count = 0
+    for row in conn.execute(
+        f"SELECT task_id, payload, created_at FROM task_events WHERE kind = 'watchdog_observed' AND task_id IN ({placeholders}) ORDER BY id",
+        tuple(task_ids),
+    ).fetchall():
+        payload = row["payload"]
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                payload = None
+        if not isinstance(payload, dict):
+            continue
+        if not payload.get("auto_quarantine_triggered"):
+            continue
+        recent_auto_quarantine_count += 1
+        auto_task_ids.add(row["task_id"])
+        latest_auto_quarantine_at = max(latest_auto_quarantine_at, int(row["created_at"] or 0))
+        rc = payload.get("auto_quarantine_reason_code") or payload.get("reason_code")
+        if rc:
+            reason_codes[str(rc)] = reason_codes.get(str(rc), 0) + 1
+
+    active_rows = conn.execute(
+        f"SELECT task_id, reason_code FROM task_quarantines WHERE released_at IS NULL AND task_id IN ({placeholders})",
+        tuple(task_ids),
+    ).fetchall()
+    active_quarantine_count = len(active_rows)
+    auto_quarantined_active_ids: list[str] = []
+    for row in active_rows:
+        tid = row["task_id"]
+        if tid in auto_task_ids:
+            auto_quarantined_active_ids.append(tid)
+            continue
+        diags = diagnostics_per_task.get(tid) or []
+        if any((d.get("data") or {}).get("auto_quarantine_triggered") for d in diags):
+            auto_quarantined_active_ids.append(tid)
+    auto_quarantined_active_ids = sorted(set(auto_quarantined_active_ids))
+    top_reason_code, top_reason_label = summarize_auto_quarantine_reason_counts(reason_codes)
+    reason_labels = {
+        code: humanize_auto_quarantine_reason(code) or code
+        for code in reason_codes
+    }
+    return {
+        "active_quarantine_count": active_quarantine_count,
+        "auto_quarantined_active_count": len(auto_quarantined_active_ids),
+        "auto_quarantined_task_ids": auto_quarantined_active_ids,
+        "recent_auto_quarantine_count": recent_auto_quarantine_count,
+        "reason_codes": reason_codes,
+        "reason_labels": reason_labels,
+        "top_reason_code": top_reason_code,
+        "top_reason_label": top_reason_label,
+        "latest_auto_quarantine_at": latest_auto_quarantine_at,
     }
 
 
@@ -433,6 +516,11 @@ def get_board(
 
         # Stable per-column ordering already applied by list_tasks
         # (priority DESC, created_at ASC), keep as-is.
+        runtime_guardrails = _runtime_guardrails_rollup(
+            conn,
+            diagnostics_per_task,
+            task_ids=[t.id for t in tasks],
+        )
 
         # List of known tenants for the UI filter dropdown.
         tenants = [
@@ -457,6 +545,7 @@ def get_board(
             "tenants": tenants,
             "assignees": assignees,
             "latest_event_id": int(latest_event_id),
+            "runtime_guardrails": runtime_guardrails,
             "now": int(time.time()),
         }
     finally:
@@ -1000,6 +1089,87 @@ def list_diagnostics(
 
 class ReclaimBody(BaseModel):
     reason: Optional[str] = None
+
+
+class QuarantineBody(BaseModel):
+    reason_code: str
+    run_id: Optional[int] = None
+    clear_policy: str = "manual_only"
+
+
+class QuarantineReleaseBody(BaseModel):
+    reason: Optional[str] = None
+
+
+@router.post("/tasks/{task_id}/watchdog")
+def watchdog_task_endpoint(
+    task_id: str,
+    board: Optional[str] = Query(None),
+):
+    """Re-run runtime watchdog classification for one task and return the
+    current structured result.
+
+    Read-only endpoint used by the dashboard's probe-refresh action for
+    runtime diagnostics (e.g. probe_blind). This does not mutate the
+    task; it simply recomputes the live classification from current DB
+    + process evidence so the operator can refresh the board truth
+    without leaving the UI.
+    """
+    board = _resolve_board(board)
+    conn = _conn(board=board)
+    try:
+        from hermes_cli.runtime_watchdog import classify_task_runtime
+
+        result = classify_task_runtime(conn, task_id)
+        return {"ok": True, "task_id": task_id, "classification": result.to_dict()}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@router.post("/tasks/{task_id}/quarantine")
+def quarantine_task_endpoint(
+    task_id: str,
+    payload: QuarantineBody,
+    board: Optional[str] = Query(None),
+):
+    board = _resolve_board(board)
+    conn = _conn(board=board)
+    try:
+        ok = kanban_db.set_task_quarantine(
+            conn,
+            task_id,
+            run_id=payload.run_id,
+            reason_code=payload.reason_code,
+            clear_policy=payload.clear_policy or "manual_only",
+        )
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"unknown task id: {task_id}")
+        overlay = kanban_db.get_task_quarantine(conn, task_id)
+        return {"ok": True, "task_id": task_id, "quarantine": overlay}
+    finally:
+        conn.close()
+
+
+@router.post("/tasks/{task_id}/quarantine/release")
+def release_quarantine_task_endpoint(
+    task_id: str,
+    payload: QuarantineReleaseBody,
+    board: Optional[str] = Query(None),
+):
+    board = _resolve_board(board)
+    conn = _conn(board=board)
+    try:
+        ok = kanban_db.clear_task_quarantine(conn, task_id, reason=payload.reason)
+        if not ok:
+            raise HTTPException(
+                status_code=409,
+                detail=f"cannot release quarantine for {task_id}: not quarantined or unknown id",
+            )
+        return {"ok": True, "task_id": task_id}
+    finally:
+        conn.close()
 
 
 @router.post("/tasks/{task_id}/reclaim")

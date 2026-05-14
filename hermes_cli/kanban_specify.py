@@ -67,6 +67,9 @@ heading, in this order:
 Rules:
   - Keep the tightened title close in meaning to the original idea — do
     NOT invent a different project.
+  - Match the language of the source task. If the title/body are Korean or
+    the board context is Korean, return both `title` and `body` in Korean
+    unless the task explicitly requires another language.
   - If the original idea is already detailed, preserve its substance and
     just reformat into the sections above.
   - Never add invented requirements the user didn't hint at.

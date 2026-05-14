@@ -3,6 +3,21 @@ from types import SimpleNamespace
 from hermes_cli.status import show_status
 
 
+def _patch_basic_status_deps(monkeypatch, status_mod, tmp_path):
+    import hermes_cli.auth as auth_mod
+
+    monkeypatch.setattr(status_mod, "get_env_path", lambda: tmp_path / ".env", raising=False)
+    monkeypatch.setattr(status_mod, "get_hermes_home", lambda: tmp_path, raising=False)
+    monkeypatch.setattr(status_mod, "load_config", lambda: {"model": "gpt-5.4", "kanban": {"max_spawn": 1}}, raising=False)
+    monkeypatch.setattr(status_mod, "resolve_requested_provider", lambda requested=None: "openai-codex", raising=False)
+    monkeypatch.setattr(status_mod, "resolve_provider", lambda requested=None, **kwargs: "openai-codex", raising=False)
+    monkeypatch.setattr(status_mod, "provider_label", lambda provider: "OpenAI Codex", raising=False)
+    monkeypatch.setattr(auth_mod, "get_nous_auth_status", lambda: {}, raising=False)
+    monkeypatch.setattr(auth_mod, "get_codex_auth_status", lambda: {}, raising=False)
+    monkeypatch.setattr(auth_mod, "get_qwen_auth_status", lambda: {}, raising=False)
+    monkeypatch.setattr(auth_mod, "get_minimax_oauth_auth_status", lambda: {}, raising=False)
+
+
 def test_show_status_includes_tavily_key(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-1234567890abcdef")
@@ -81,6 +96,44 @@ def test_show_status_reports_nous_auth_error(monkeypatch, capsys, tmp_path):
     assert "Error:      Refresh session has been revoked" in output
     assert "Access exp:" in output
     assert "Key exp:" in output
+
+
+def test_show_status_reports_kanban_runtime_guardrails(monkeypatch, capsys, tmp_path):
+    from hermes_cli import status as status_mod
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _patch_basic_status_deps(monkeypatch, status_mod, tmp_path)
+
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="runtime hold")
+        kb.set_task_quarantine(conn, tid, reason_code="reclaimed_then_probe_blind")
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn,
+                tid,
+                "watchdog_observed",
+                {
+                    "base_state": "probe_blind",
+                    "reason_code": "probe_blind",
+                    "auto_quarantine_triggered": True,
+                    "auto_quarantine_reason_code": "reclaimed_then_probe_blind",
+                },
+            )
+    finally:
+        conn.close()
+
+    status_mod.show_status(SimpleNamespace(all=False, deep=False))
+
+    output = capsys.readouterr().out
+    assert "Kanban Runtime Guardrails" in output
+    assert "Active slot:  1 active worker" in output
+    assert "Active holds: 1" in output
+    assert "Auto-held:    1" in output
+    assert "Recent auto:  1" in output
+    assert "Top reason:   reclaim recurrence after blind probe (reclaimed_then_probe_blind)" in output
 
 
 def test_show_status_reports_vercel_backend_contract(monkeypatch, capsys, tmp_path):

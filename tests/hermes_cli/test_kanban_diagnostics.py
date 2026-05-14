@@ -9,6 +9,7 @@ engine works on sqlite3.Row objects as well as dataclasses.
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -555,3 +556,238 @@ def test_stranded_in_ready_works_on_real_db_row(kanban_home):
         assert stranded[0].data["assignee"] == "ghost"
     finally:
         conn.close()
+
+
+def test_runtime_watchdog_wrapper_adds_zombie_diagnostic(kanban_home, monkeypatch):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="runtime zombie", assignee="demo")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None
+        run = kb.latest_run(conn, tid)
+        assert run is not None
+        conn.execute("UPDATE task_runs SET worker_pid = ? WHERE id = ?", (999999, run.id))
+        conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (999999, tid))
+        conn.commit()
+
+        import hermes_cli.runtime_watchdog as rw
+
+        monkeypatch.setattr(
+            rw,
+            "_probe_owner",
+            lambda current_run: {"valid": False, "detail": "pid missing"},
+        )
+
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        diags = kd.compute_task_diagnostics_with_runtime(
+            conn,
+            task,
+            kb.list_events(conn, tid),
+            kb.list_runs(conn, tid),
+        )
+    finally:
+        conn.close()
+
+    runtime_diags = [d for d in diags if d.kind == "watchdog_zombie_active"]
+    assert len(runtime_diags) == 1
+    d = runtime_diags[0]
+    assert d.severity == "critical"
+    assert d.data["base_state"] == "zombie_active"
+    assert any(a.kind == "reclaim" for a in d.actions)
+
+
+def test_runtime_watchdog_probe_blind_offers_refresh_action(kanban_home, monkeypatch):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="runtime blind", assignee="demo")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None
+
+        import hermes_cli.runtime_watchdog as rw
+
+        monkeypatch.setattr(
+            rw,
+            "_probe_owner",
+            lambda current_run: {"valid": None, "detail": "permission denied"},
+        )
+
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        diags = kd.compute_task_diagnostics_with_runtime(
+            conn,
+            task,
+            kb.list_events(conn, tid),
+            kb.list_runs(conn, tid),
+        )
+    finally:
+        conn.close()
+
+    runtime_diags = [d for d in diags if d.kind == "watchdog_probe_blind"]
+    assert len(runtime_diags) == 1
+    refresh_actions = [a for a in runtime_diags[0].actions if a.kind == "watchdog_refresh"]
+    assert len(refresh_actions) == 1
+    assert refresh_actions[0].suggested is True
+    quarantine_actions = [a for a in runtime_diags[0].actions if a.kind == "quarantine_set"]
+    assert len(quarantine_actions) == 1
+    assert quarantine_actions[0].payload["reason_code"] == "runtime_probe_blind"
+
+
+def test_runtime_watchdog_quarantined_probe_blind_surfaces_hold_action(kanban_home, monkeypatch):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="runtime blind quarantined", assignee="demo")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None
+        run = kb.latest_run(conn, tid)
+        assert run is not None
+
+        import hermes_cli.runtime_watchdog as rw
+
+        monkeypatch.setattr(
+            rw,
+            "_probe_owner",
+            lambda current_run: {"valid": None, "detail": "permission denied"},
+        )
+        assert kb.set_task_quarantine(
+            conn,
+            tid,
+            run_id=run.id,
+            reason_code="repeated_blind_probe",
+            clear_policy="manual_only",
+        ) is True
+
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        diags = kd.compute_task_diagnostics_with_runtime(
+            conn,
+            task,
+            kb.list_events(conn, tid),
+            kb.list_runs(conn, tid),
+        )
+    finally:
+        conn.close()
+
+    runtime_diags = [d for d in diags if d.kind == "watchdog_probe_blind"]
+    assert len(runtime_diags) == 1
+    diag = runtime_diags[0]
+    assert diag.data["is_quarantined"] is True
+    assert any(a.kind == "quarantine_release" for a in diag.actions)
+    assert not any(a.kind == "watchdog_refresh" for a in diag.actions)
+
+
+def test_runtime_watchdog_probe_blind_surfaces_auto_quarantine_evidence(kanban_home, monkeypatch):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="runtime blind evidence", assignee="demo")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None
+        run = kb.latest_run(conn, tid)
+        assert run is not None
+
+        import hermes_cli.runtime_watchdog as rw
+
+        monkeypatch.setattr(
+            rw,
+            "_probe_owner",
+            lambda current_run: {"valid": None, "detail": "permission denied"},
+        )
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn,
+                tid,
+                "watchdog_observed",
+                {
+                    "base_state": "probe_blind",
+                    "prior_streak": 1,
+                    "reclaimed_recurrence": True,
+                    "auto_quarantine_triggered": True,
+                    "auto_quarantine_reason_code": "reclaimed_then_probe_blind",
+                },
+                run_id=run.id,
+            )
+        assert kb.set_task_quarantine(
+            conn,
+            tid,
+            run_id=run.id,
+            reason_code="reclaimed_then_probe_blind",
+            clear_policy="manual_only",
+        ) is True
+
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        diags = kd.compute_task_diagnostics_with_runtime(
+            conn,
+            task,
+            kb.list_events(conn, tid),
+            kb.list_runs(conn, tid),
+        )
+    finally:
+        conn.close()
+
+    diag = next(d for d in diags if d.kind == "watchdog_probe_blind")
+    assert diag.data["prior_streak"] == 1
+    assert diag.data["reclaimed_recurrence"] is True
+    assert diag.data["auto_quarantine_triggered"] is True
+    assert diag.data["auto_quarantine_reason_code"] == "reclaimed_then_probe_blind"
+    assert diag.data["quarantine_reason_code"] == "reclaimed_then_probe_blind"
+
+
+def test_runtime_watchdog_wrapper_stays_silent_for_done_task(kanban_home):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="done task", assignee="demo")
+        ok = kb.complete_task(conn, tid, summary="done")
+        assert ok is True
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        diags = kd.compute_task_diagnostics_with_runtime(
+            conn,
+            task,
+            kb.list_events(conn, tid),
+            kb.list_runs(conn, tid),
+        )
+    finally:
+        conn.close()
+
+    assert all(not d.kind.startswith("watchdog_") for d in diags)
+
+
+def test_diagnostics_cli_json_includes_watchdog_signal(kanban_home, monkeypatch, capsys):
+    import argparse
+    from hermes_cli import kanban
+    import hermes_cli.runtime_watchdog as rw
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="cli zombie", assignee="demo")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None
+        run = kb.latest_run(conn, tid)
+        assert run is not None
+        conn.execute("UPDATE task_runs SET worker_pid = ? WHERE id = ?", (999999, run.id))
+        conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (999999, tid))
+        conn.commit()
+
+        monkeypatch.setattr(
+            rw,
+            "_probe_owner",
+            lambda current_run: {"valid": False, "detail": "pid missing"},
+        )
+        monkeypatch.setattr(kanban.kb, "init_db", lambda *args, **kwargs: None)
+        monkeypatch.setattr(kanban.kb, "connect", lambda *args, **kwargs: conn)
+
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="root")
+        kanban.build_parser(sub)
+        args = parser.parse_args(["kanban", "diagnostics", "--task", tid, "--json"])
+        exit_code = kanban.kanban_command(args)
+        captured = capsys.readouterr()
+    finally:
+        conn.close()
+
+    assert exit_code == 0
+    payload = json.loads(captured.out)
+    assert payload[0]["task_id"] == tid
+    kinds = [d["kind"] for d in payload[0]["diagnostics"]]
+    assert "watchdog_zombie_active" in kinds

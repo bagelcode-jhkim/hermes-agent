@@ -89,6 +89,7 @@ def _target_alias(target: str) -> str:
         "cortex_todo": "todo",
         "brain_sync_wiki_candidate": "wiki",
         "kanban_candidate": "kanban",
+        "linear_issue": "linear",
     }
     return aliases.get(target, target)
 
@@ -124,8 +125,63 @@ def _target_for_command(target_alias: str) -> str:
         "todo": "cortex_todo",
         "wiki": "brain_sync_wiki_candidate",
         "kanban": "kanban_candidate",
+        "linear": "linear_issue",
     }.get(target_alias, target_alias)
 
+
+# ---------------------------------------------------------------------------
+# Deterministic source_key helpers (schema v0)
+# ---------------------------------------------------------------------------
+
+def _derive_source_key(candidate: dict[str, Any]) -> str:
+    """Return a deterministic, compact source_key for a routing candidate.
+
+    Priority:
+        1. linear.source_key if present
+        2. candidate["source_key"] if present
+        3. Telegram provenance from source / candidate top-level fields
+    """
+    linear = candidate.get("linear") if isinstance(candidate.get("linear"), dict) else {}
+    if linear.get("source_key"):
+        return str(linear["source_key"])
+    if candidate.get("source_key"):
+        return str(candidate["source_key"])
+    source = candidate.get("source") if isinstance(candidate.get("source"), dict) else {}
+    chat_id = source.get("chat_id") or candidate.get("chat_id") or ""
+    thread_id = source.get("thread_id") or candidate.get("thread_id") or ""
+    message_id = source.get("message_id") or candidate.get("message_id") or ""
+    return f"telegram:{chat_id}:{thread_id}:{message_id}".rstrip(":")
+
+
+def _linear_issue_description_body(
+    *,
+    title: str,
+    content: str,
+    source_key: str,
+) -> str:
+    """Build a structured fallback markdown body for a Linear issue."""
+    body = [
+        "## 요약",
+        f"- {title}",
+        "",
+        "## 현재 상태",
+        "- Telegram Quick Action에서 승격된 작업",
+        f"- 원문: {content}",
+        "",
+        "## 다음 액션",
+        "- owner/surface 확인 후 실제 실행 경로로 연결",
+        "",
+        "## 메타",
+        "- source_kind: telegram_quick_action",
+        f"- source_key: {source_key}",
+        "- kb_intent: preserve_as_operating_knowledge",
+    ]
+    return "\n".join(body)
+
+
+# ---------------------------------------------------------------------------
+# Formatting
+# ---------------------------------------------------------------------------
 
 def format_candidate_card(row: dict[str, Any], *, index: int | None = None, verbose: bool = False) -> str:
     """Format one routing candidate for compact chat surfaces.
@@ -346,6 +402,48 @@ def _cmem_todo_args(candidate: dict[str, Any], promotion: dict[str, Any]) -> lis
     ]
 
 
+def _linear_issue_description(candidate: dict[str, Any], promotion: dict[str, Any]) -> str:
+    linear = candidate.get("linear") if isinstance(candidate.get("linear"), dict) else {}
+    if linear.get("description"):
+        return str(linear["description"])
+    title = str(candidate.get("title") or promotion.get("title") or "Telegram Quick Action issue")
+    content = str(candidate.get("content") or promotion.get("content") or title).strip()
+    return _linear_issue_description_body(
+        title=title,
+        content=content,
+        source_key=_derive_source_key(candidate),
+    )
+
+
+def _linear_issue_args(candidate: dict[str, Any], promotion: dict[str, Any]) -> list[str]:
+    linear = candidate.get("linear") if isinstance(candidate.get("linear"), dict) else {}
+    title = str(linear.get("title") or candidate.get("title") or promotion.get("title") or "Telegram Quick Action issue")
+    project = str(linear.get("project") or "Mina / Area / Runtime and Ops")
+    team = str(linear.get("team") or "JKI")
+    priority = str(linear.get("priority") or 3)
+    source_key = str(linear.get("source_key") or candidate.get("source_key") or _derive_source_key(candidate))
+    identifier = str(linear.get("identifier") or "")
+    args = [
+        sys.executable,
+        str(Path.home() / ".hermes" / "scripts" / "mina_linear_session_issue_upsert.py"),
+        "--title",
+        title,
+        "--description",
+        _linear_issue_description(candidate, promotion),
+        "--project",
+        project,
+        "--team",
+        team,
+        "--priority",
+        priority,
+    ]
+    if source_key:
+        args.extend(["--source-key", source_key])
+    if identifier:
+        args.extend(["--identifier", identifier])
+    return args
+
+
 def _run_command(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, text=True, capture_output=True, timeout=30, check=False)
 
@@ -411,6 +509,21 @@ def _execute_one_promotion(
             return {**record, "status": "dry_run"}
         _append_jsonl(_jsonl_path(KANBAN_CANDIDATES, home), record)
         return {**record, "status": "executed"}
+
+    if target in {"linear", "linear_issue"}:
+        args = _linear_issue_args(candidate, promotion)
+        base["operation"] = "linear_issue_upsert"
+        base["command"] = args
+        if dry_run:
+            return {**base, "status": "dry_run"}
+        proc = (runner or _run_command)(args)
+        return {
+            **base,
+            "status": "executed" if proc.returncode == 0 else "failed",
+            "returncode": proc.returncode,
+            "stdout": (proc.stdout or "").strip()[-2000:],
+            "stderr": (proc.stderr or "").strip()[-2000:],
+        }
 
     return {**base, "status": "failed", "error": f"Unsupported target: {target}"}
 
@@ -551,11 +664,11 @@ def cli_main(argv: list[str] | None = None) -> int:
 
     p_promote = sub.add_parser("promote", help="Mark a candidate promoted and append promotions.jsonl")
     p_promote.add_argument("id")
-    p_promote.add_argument("--to", required=True, choices=["cortex", "wiki", "kanban", "cortex_memory", "cortex_todo", "brain_sync_wiki_candidate", "kanban_candidate"])
+    p_promote.add_argument("--to", required=True, choices=["cortex", "wiki", "kanban", "linear_issue", "cortex_memory", "cortex_todo", "brain_sync_wiki_candidate", "kanban_candidate"])
 
     p_execute = sub.add_parser("execute", help="Execute pending promotions into Cortex or local candidate ledgers")
     p_execute.add_argument("--limit", type=int, default=20)
-    p_execute.add_argument("--target", choices=["cortex", "wiki", "kanban", "cortex_memory", "cortex_todo", "brain_sync_wiki_candidate", "kanban_candidate"])
+    p_execute.add_argument("--target", choices=["cortex", "wiki", "kanban", "linear_issue", "cortex_memory", "cortex_todo", "brain_sync_wiki_candidate", "kanban_candidate"])
     p_execute.add_argument("--dry-run", action="store_true")
 
     p_discard = sub.add_parser("discard", help="Discard a routing candidate")

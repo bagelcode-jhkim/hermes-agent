@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.local/hermes-runtime-supervisor-spec/artifacts/expected_classification.schema.json",
+  "title": "Hermes Expected Classification",
+  "description": "Expected watchdog classification output for a runtime supervisor fixture.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "base_state",
+    "is_quarantined",
+    "reason_code",
+    "suggested_action_class"
+  ],
+  "properties": {
+    "run_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "task_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "base_state": {
+      "type": "string",
+      "enum": [
+        "live",
+        "stalled",
+        "probe_blind",
+        "zombie_active",
+        "completed",
+        "cleared"
+      ]
+    },
+    "is_quarantined": {
+      "type": "boolean"
+    },
+    "quarantine_reason_code": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason_code": {
+      "type": "string"
+    },
+    "suggested_action_class": {
+      "type": "string",
+      "enum": [
+        "continue",
+        "reprobe",
+        "clear_active",
+        "quarantine_hold",
+        "reclaim_candidate",
+        "reopen_candidate",
+        "mirror_resync_only"
+      ]
+    },
+    "projection_mismatch": {
+      "type": "boolean",
+      "default": false
+    },
+    "notes": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "allowed_action_classes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "continue",
+          "reprobe",
+          "clear_active",
+          "quarantine_hold",
+          "reclaim_candidate",
+          "reopen_candidate",
+          "mirror_resync_only"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "forbidden_action_classes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "continue",
+          "reprobe",
+          "clear_active",
+          "quarantine_hold",
+          "reclaim_candidate",
+          "reopen_candidate",
+          "mirror_resync_only"
+        ]
+      },
+      "uniqueItems": true
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "is_quarantined": {
+            "const": true
+          }
+        },
+        "required": [
+          "is_quarantined"
+        ]
+      },
+      "then": {
+        "required": [
+          "quarantine_reason_code"
+        ],
+        "properties": {
+          "quarantine_reason_code": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}
