@@ -766,6 +766,44 @@ def test_has_spawnable_ready_false_when_only_quarantined_tasks(kanban_home, monk
         assert kb.has_spawnable_ready(conn) is False
 
 
+def test_complete_task_auto_archives_autonomy_queue_replenishment_meta_task(kanban_home):
+    with kb.connect() as conn:
+        task_id = kb.create_task(
+            conn,
+            title="Autonomy queue replenishment: unblock next actionable task",
+            body=(
+                "Restore the 24/7 active-autonomy invariant by auditing blocked/"
+                "quarantined/nonspawnable work and nominating the next safe task."
+            ),
+            assignee="alice",
+            created_by="Mina",
+        )
+        assert kb.complete_task(conn, task_id, summary="created the next control-plane follow-up") is True
+        task = kb.get_task(conn, task_id)
+        assert task is not None
+        assert task.status == "archived"
+
+
+def test_complete_task_does_not_auto_archive_replenishment_task_with_dependency_links(kanban_home):
+    with kb.connect() as conn:
+        parent_id = kb.create_task(
+            conn,
+            title="Autonomy queue replenishment: unblock next actionable task",
+            body=(
+                "Restore the 24/7 active-autonomy invariant by auditing blocked/"
+                "quarantined/nonspawnable work and nominating the next safe task."
+            ),
+            assignee="alice",
+            created_by="Mina",
+        )
+        child_id = kb.create_task(conn, title="downstream", assignee="alice", parents=[parent_id])
+        assert child_id
+        assert kb.complete_task(conn, parent_id, summary="linked meta task stays inspectable") is True
+        task = kb.get_task(conn, parent_id)
+        assert task is not None
+        assert task.status == "done"
+
+
 def test_has_spawnable_ready_true_when_unquarantined_spawnable_task_present(kanban_home, monkeypatch):
     from hermes_cli import profiles
     monkeypatch.setattr(profiles, "profile_exists", lambda name: True)

@@ -2642,7 +2642,48 @@ def complete_task(
     _clear_failure_counter(conn, task_id)
     # Recompute ready status for dependents (separate txn so children see done).
     recompute_ready(conn)
+    task_after = get_task(conn, task_id)
+    if _should_auto_archive_completed_task(conn, task_after):
+        archive_task(conn, task_id)
     return True
+
+
+def _is_autonomy_queue_replenishment_task(task: Task | None) -> bool:
+    if task is None:
+        return False
+    title = str(task.title or "").strip().casefold()
+    body = str(task.body or "").casefold()
+    return (
+        title.startswith("autonomy queue replenishment:")
+        and "unblock next actionable task" in title
+        and "24/7 active-autonomy invariant" in body
+    )
+
+
+def _task_has_links(conn: sqlite3.Connection, task_id: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 AS present FROM task_links WHERE parent_id = ? OR child_id = ? LIMIT 1",
+        (task_id, task_id),
+    ).fetchone()
+    return bool(row)
+
+
+def _should_auto_archive_completed_task(
+    conn: sqlite3.Connection,
+    task: Task | None,
+) -> bool:
+    """Return True when a freshly completed task should be auto-archived.
+
+    Today this is intentionally narrow: only control-plane queue-replenishment
+    meta tasks are auto-archived, and only when they have no dependency links.
+    Keeping linked tasks as ``done`` preserves parent/child semantics for future
+    dependency recomputes and operator inspection.
+    """
+    if not _is_autonomy_queue_replenishment_task(task):
+        return False
+    if task is None or task.status != "done":
+        return False
+    return not _task_has_links(conn, task.id)
 
 
 def edit_completed_task_result(

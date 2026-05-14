@@ -972,8 +972,10 @@
   }
 
   // -------------------------------------------------------------------------
-  // Attention strip — surfaces every task with active diagnostics,
-  // severity-marked (warning/error/critical). Collapsed by default; click
+  // Attention strip — surfaces tasks with active board-level diagnostics,
+  // severity-marked (warning/error/critical). Historical done+warning cards
+  // stay visible in the drawer/card payload but are suppressed from the strip
+  // via `task.attention.include_in_strip === false`. Collapsed by default; click
   // Show to expand into per-task rows with Open buttons. Dismissible
   // per session via state flag.
   // -------------------------------------------------------------------------
@@ -983,6 +985,8 @@
     const out = [];
     for (const col of boardData.columns) {
       for (const t of col.tasks || []) {
+        const att = t.attention || null;
+        if (att && att.include_in_strip === false) continue;
         if (t.diagnostics && t.diagnostics.length > 0) out.push(t);
         else if (t.warnings && t.warnings.count > 0) out.push(t);
       }

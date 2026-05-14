@@ -140,6 +140,8 @@ BOARD_COLUMNS: list[str] = [
 
 _CARD_SUMMARY_PREVIEW_CHARS = 200
 
+_ATTENTION_DONE_SUPPRESSED_SEVERITIES = {None, "warning"}
+
 
 def _task_dict(
     task: kanban_db.Task,
@@ -317,6 +319,42 @@ def _warnings_summary_from_diagnostics(
         "kinds": kinds,
         "latest_at": latest,
         "highest_severity": highest_sev,
+    }
+
+
+def _attention_summary_for_task(task_dict: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Classify whether a task should appear in the board-level attention strip.
+
+    The strip is meant to surface *currently actionable* board attention, not
+    every historical advisory attached to a card. Completed tasks with
+    warning-only diagnostics stay visible on the card/drawer payload but are
+    suppressed from the top strip by default to avoid chronic noise.
+    """
+    diagnostics = task_dict.get("diagnostics") or []
+    warnings = task_dict.get("warnings")
+    if not diagnostics and not warnings:
+        return None
+    status = str(task_dict.get("status") or "")
+    highest_severity = None
+    kinds: list[str] = []
+    if isinstance(warnings, dict):
+        highest_severity = warnings.get("highest_severity")
+        raw_kinds = warnings.get("kinds") or {}
+        if isinstance(raw_kinds, dict):
+            kinds = sorted(str(k) for k in raw_kinds.keys())
+    include_in_strip = True
+    classification = "active"
+    reason = "active_diagnostic"
+    if status == "done" and highest_severity in _ATTENTION_DONE_SUPPRESSED_SEVERITIES:
+        include_in_strip = False
+        classification = "historical"
+        reason = "done_warning_only"
+    return {
+        "include_in_strip": include_in_strip,
+        "classification": classification,
+        "reason": reason,
+        "highest_severity": highest_severity,
+        "kinds": kinds,
     }
 
 
@@ -511,6 +549,7 @@ def get_board(
                 # needs the summary.
                 d["diagnostics"] = diags
                 d["warnings"] = _warnings_summary_from_diagnostics(diags)
+                d["attention"] = _attention_summary_for_task(d)
             col = t.status if t.status in columns else "todo"
             columns[col].append(d)
 
@@ -576,6 +615,7 @@ def get_task(task_id: str, board: Optional[str] = Query(None)):
         if diag_list:
             task_d["diagnostics"] = diag_list
             task_d["warnings"] = _warnings_summary_from_diagnostics(diag_list)
+            task_d["attention"] = _attention_summary_for_task(task_d)
         return {
             "task": task_d,
             "comments": [_comment_dict(c) for c in kanban_db.list_comments(conn, task_id)],

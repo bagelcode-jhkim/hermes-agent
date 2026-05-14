@@ -1555,6 +1555,58 @@ def test_board_warnings_cleared_after_clean_completion(client):
     assert parent_dict.get("warnings") is None
 
 
+def test_done_warning_only_task_is_suppressed_from_attention_strip(client):
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title="done advisory", assignee="alice")
+        ok = kb.complete_task(
+            conn,
+            task_id,
+            summary="Completed; see phantom t_deadbeefcafe for follow-up context.",
+        )
+        assert ok is True
+    finally:
+        conn.close()
+
+    r = client.get("/api/plugins/kanban/board", params={"include_archived": True})
+    assert r.status_code == 200
+    data = r.json()
+    tasks = [t for col in data["columns"] for t in col["tasks"]]
+    task = next(t for t in tasks if t["id"] == task_id)
+    assert task["status"] == "done"
+    assert task["warnings"]["highest_severity"] == "warning"
+    assert task["attention"]["include_in_strip"] is False
+    assert task["attention"]["classification"] == "historical"
+    assert task["attention"]["reason"] == "done_warning_only"
+
+
+def test_active_warning_task_remains_in_attention_strip(client):
+    conn = kb.connect()
+    try:
+        parent = kb.create_task(conn, title="active warning", assignee="alice")
+        real = kb.create_task(conn, title="real", assignee="x", created_by="alice")
+
+        import pytest as _pytest
+        with _pytest.raises(kb.HallucinatedCardsError):
+            kb.complete_task(
+                conn,
+                parent,
+                summary="first attempt phantom",
+                created_cards=[real, "t_phantom11"],
+            )
+    finally:
+        conn.close()
+
+    r = client.get("/api/plugins/kanban/board", params={"include_archived": True})
+    assert r.status_code == 200
+    data = r.json()
+    tasks = [t for col in data["columns"] for t in col["tasks"]]
+    row = next(t for t in tasks if t["id"] == parent)
+    assert row["status"] in {"ready", "running", "blocked", "todo", "triage"}
+    assert row["attention"]["include_in_strip"] is True
+    assert row["attention"]["classification"] == "active"
+
+
 def test_reclaim_endpoint_releases_running_claim(client):
     """POST /tasks/<id>/reclaim drops the claim, returns ok, and emits
     a manual reclaimed event."""
@@ -2183,3 +2235,10 @@ def test_dashboard_bundle_surfaces_dispatch_tick_summary_notice():
     assert "function formatDispatchSummary" in dist
     assert "setNotice(formatDispatchSummary(res));" in dist
     assert "text-muted-foreground px-2" in dist
+
+
+def test_dashboard_bundle_respects_attention_include_in_strip_flag():
+    repo_root = Path(__file__).resolve().parents[2]
+    dist = (repo_root / "plugins/kanban/dashboard/dist/index.js").read_text(encoding="utf-8")
+    assert "const att = t.attention || null;" in dist
+    assert "if (att && att.include_in_strip === false) continue;" in dist
