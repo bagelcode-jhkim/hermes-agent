@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli import active_autonomy
 from hermes_cli import kanban_db as kb
 
 
@@ -601,6 +602,19 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_watchdog.add_argument("task_id")
     p_watchdog.add_argument("--json", action="store_true")
 
+    # --- board-health ---
+    p_board_health = sub.add_parser(
+        "board-health",
+        help="Summarize board-level active autonomy truth surface",
+    )
+    p_board_health.add_argument("--json", action="store_true")
+    p_board_health.add_argument(
+        "--stall-grace-seconds",
+        type=int,
+        default=300,
+        help="Grace window before ready-without-active counts as stalled (default: 300)",
+    )
+
     # --- assignees ---
     p_asg = sub.add_parser(
         "assignees",
@@ -817,6 +831,7 @@ def kanban_command(args: argparse.Namespace) -> int:
         "runs":     _cmd_runs,
         "heartbeat": _cmd_heartbeat,
         "watchdog": _cmd_watchdog,
+        "board-health": _cmd_board_health,
         "assignees": _cmd_assignees,
         "notify-subscribe":   _cmd_notify_subscribe,
         "notify-list":        _cmd_notify_list,
@@ -1119,6 +1134,39 @@ def _cmd_watchdog(args: argparse.Namespace) -> int:
         print(json.dumps(result.to_dict(), ensure_ascii=False))
     else:
         print(format_watchdog_summary(result))
+    return 0
+
+
+def _cmd_board_health(args: argparse.Namespace) -> int:
+    with kb.connect() as conn:
+        snapshot = active_autonomy.collect_board_snapshot(
+            conn,
+            stall_grace_seconds=max(0, int(getattr(args, "stall_grace_seconds", 300))),
+        )
+    if getattr(args, "json", False):
+        print(json.dumps(snapshot, indent=2, ensure_ascii=False))
+        return 0
+
+    counts = snapshot["counts"]
+    print(f"board: {snapshot['board']}")
+    print(f"state: {snapshot['system_state']}")
+    print(
+        "counts: "
+        f"active={counts['active']} "
+        f"spawnable_ready={counts['spawnable_ready']} "
+        f"blocked={counts['blocked']} "
+        f"quarantined={counts['quarantined']} "
+        f"orphaned={counts['orphaned']}"
+    )
+    stall = snapshot["stall"]
+    if stall["reference_at"]:
+        age = stall["age_seconds"] if stall["age_seconds"] is not None else "-"
+        print(
+            f"stall_window: stalled={'yes' if stall['is_stalled'] else 'no'} "
+            f"age={age}s grace={stall['grace_seconds']}s"
+        )
+    if snapshot["dispatch_context"]["pm_action_recommended"]:
+        print("pm_action: dispatch next spawnable task")
     return 0
 
 
