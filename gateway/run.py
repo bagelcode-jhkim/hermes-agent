@@ -16085,7 +16085,7 @@ class GatewayRunner:
             # explaining that no response arrived (so the agent can adapt
             # rather than hang forever).
             # ------------------------------------------------------------------
-            def _clarify_callback_sync(question: str, choices) -> str:
+            def _clarify_gateway_callback_sync(question: str, choices) -> str:
                 from tools import clarify_gateway as _clarify_mod
                 import uuid as _uuid
 
@@ -16147,7 +16147,7 @@ class GatewayRunner:
                     return f"[user did not respond within {int(timeout / 60)}m]"
                 return response
 
-            agent.clarify_callback = _clarify_callback_sync
+            agent.clarify_callback = _clarify_gateway_callback_sync
 
             # Store agent reference for interrupt support
             agent_holder[0] = agent
