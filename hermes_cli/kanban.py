@@ -601,6 +601,11 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     )
     p_watchdog.add_argument("task_id")
     p_watchdog.add_argument("--json", action="store_true")
+    p_watchdog.add_argument(
+        "--no-emit-state",
+        action="store_true",
+        help="Skip writing watchdog telemetry snapshot under the shared Hermes root state/mina-task-telemetry/",
+    )
 
     # --- board-health ---
     p_board_health = sub.add_parser(
@@ -1126,13 +1131,40 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
 
 
 def _cmd_watchdog(args: argparse.Namespace) -> int:
-    from hermes_cli.runtime_watchdog import classify_task_runtime, format_watchdog_summary
+    from hermes_cli.runtime_watchdog import (
+        classify_task_runtime_with_evidence,
+        format_watchdog_summary,
+        write_task_telemetry_state,
+    )
 
     with kb.connect() as conn:
-        result = classify_task_runtime(conn, args.task_id)
+        result, evidence = classify_task_runtime_with_evidence(conn, args.task_id)
+
+    state_path: Path | None = None
+    state_warning: str | None = None
+    if not bool(getattr(args, "no_emit_state", False)):
+        try:
+            state_path = write_task_telemetry_state(
+                task_id=args.task_id,
+                result=result,
+                evidence=evidence,
+            )
+        except Exception as exc:
+            state_warning = f"telemetry state emit failed: {exc}"
+        else:
+            if not getattr(args, "json", False):
+                print(f"telemetry_state: {state_path}")
+
     if getattr(args, "json", False):
-        print(json.dumps(result.to_dict(), ensure_ascii=False))
+        payload = result.to_dict()
+        if state_path is not None:
+            payload["telemetry_state_path"] = str(state_path)
+        if state_warning is not None:
+            payload["telemetry_state_warning"] = state_warning
+        print(json.dumps(payload, ensure_ascii=False))
     else:
+        if state_warning is not None:
+            print(f"telemetry_state_warning: {state_warning}")
         print(format_watchdog_summary(result))
     return 0
 

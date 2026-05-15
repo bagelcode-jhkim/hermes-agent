@@ -2100,6 +2100,15 @@ def claim_task(
             {"lock": lock, "expires": expires, "run_id": run_id},
             run_id=run_id,
         )
+        _emit_kanban_task_receipt(
+            conn,
+            task_id,
+            run_id=run_id,
+            event_type="claim",
+            state="claimed",
+            status="running",
+            next_action="worker booting",
+        )
         return get_task(conn, task_id)
 
 
@@ -2614,6 +2623,16 @@ def complete_task(
             completed_payload,
             run_id=run_id,
         )
+    _emit_kanban_task_receipt(
+        conn,
+        task_id,
+        run_id=run_id,
+        event_type="complete",
+        state="succeeded",
+        status="done",
+        message=ev_summary or None,
+        next_action=None,
+    )
     # Prose-scan the summary + result for t_<hex> references that do
     # not resolve. Advisory — does not block the completion. Runs in
     # its own txn so the completion itself is already durable by the
@@ -2805,7 +2824,17 @@ def block_task(
                 summary=reason,
             )
         _append_event(conn, task_id, "blocked", {"reason": reason}, run_id=run_id)
-        return True
+    _emit_kanban_task_receipt(
+        conn,
+        task_id,
+        run_id=run_id,
+        event_type="checkpoint",
+        state="blocked",
+        status="blocked",
+        message=reason,
+        next_action=(reason.strip() if reason and reason.strip() else None),
+    )
+    return True
 
 
 def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -3516,6 +3545,16 @@ def heartbeat_worker(
             {"note": note} if note else None,
             run_id=run_id,
         )
+        _emit_kanban_task_receipt(
+            conn,
+            task_id,
+            run_id=run_id,
+            event_type="heartbeat",
+            state="running",
+            status="running",
+            message=note,
+            next_action=(note.strip() if note and note.strip() else "worker heartbeat"),
+        )
     return True
 
 
@@ -3946,6 +3985,53 @@ def _record_spawn_failure(
     )
 
 
+def _emit_kanban_task_receipt(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: int | None = None,
+    event_type: str,
+    state: str,
+    status: str,
+    message: str | None = None,
+    next_action: str | None = None,
+) -> None:
+    try:
+        from hermes_cli.task_telemetry import emit_worker_task_receipt
+    except Exception:
+        return
+
+    task = get_task(conn, task_id)
+    if task is None:
+        return
+    target_run_id = int(run_id) if run_id is not None else task.current_run_id
+    if target_run_id is None:
+        latest = latest_run(conn, task_id)
+        target_run_id = latest.id if latest is not None else None
+    if target_run_id is None:
+        return
+    run = get_run(conn, int(target_run_id)) or latest_run(conn, task_id)
+    log_path = worker_log_path(task_id)
+    pid = task.worker_pid
+    claim_lock = task.claim_lock
+    if run is not None:
+        pid = run.worker_pid or pid
+        claim_lock = run.claim_lock or claim_lock
+    emit_worker_task_receipt(
+        task_id=task_id,
+        kanban_task_id=task_id,
+        run_id=str(target_run_id),
+        status=status,
+        event_type=event_type,
+        state=state,
+        claim_lock=claim_lock,
+        pid=pid,
+        log_path=str(log_path),
+        message=message,
+        next_action=next_action,
+    )
+
+
 def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
     """Record the spawned child's pid + emit a ``spawned`` event.
 
@@ -3965,6 +4051,15 @@ def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
                 (int(pid), run_id),
             )
         _append_event(conn, task_id, "spawned", {"pid": int(pid)}, run_id=run_id)
+        _emit_kanban_task_receipt(
+            conn,
+            task_id,
+            run_id=run_id,
+            event_type="start",
+            state="starting",
+            status="running",
+            next_action="worker running",
+        )
 
 
 def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:

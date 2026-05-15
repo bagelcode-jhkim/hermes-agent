@@ -224,6 +224,78 @@ def test_board_health_stale_but_owned_running_task_is_not_orphaned_after_grace(k
     assert snapshot["counts"]["orphaned"] == 0
 
 
+def test_board_health_includes_runtime_telemetry_surface_for_active_tasks(kanban_home, monkeypatch, tmp_path):
+    from hermes_cli import active_autonomy as aa
+
+    task_id = _create_task(title="telemetry surface", assignee="alice")
+    _claim_task(task_id, worker_pid=424242)
+
+    telemetry_dir = tmp_path / "state" / "mina-task-telemetry"
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
+    state_path = telemetry_dir / f"{task_id}.json"
+    state_path.write_text('{"schema":"pm-agent-telemetry-control-plane-v0"}', encoding="utf-8")
+
+    monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(telemetry_dir))
+    monkeypatch.setattr(
+        aa.runtime_watchdog,
+        "classify_task_runtime",
+        lambda conn, task_id: SimpleNamespace(
+            base_state="live",
+            reason_code="fresh_live_receipt",
+        ),
+    )
+
+    with kb.connect() as conn:
+        snapshot = aa.collect_board_snapshot(conn, stall_grace_seconds=0)
+
+    runtime = snapshot["runtime_telemetry"]
+    assert runtime["state_dir"] == str(telemetry_dir)
+    assert runtime["state_freshness_seconds"] == 120
+    assert runtime["active_watchdog_counts"] == {"live": 1}
+    assert runtime["active_truth_counts"] == {"telemetry_verified_active": 1}
+    assert len(runtime["active_watchdog"]) == 1
+    row = runtime["active_watchdog"][0]
+    assert row["task_id"] == task_id
+    assert row["base_state"] == "live"
+    assert row["reason_code"] == "fresh_live_receipt"
+    assert row["telemetry_truth"] == "telemetry_verified_active"
+    assert row["telemetry_state_path"] == str(state_path)
+    assert row["telemetry_state_exists"] is True
+    assert isinstance(row["telemetry_state_age_seconds"], int)
+
+
+def test_board_health_marks_live_runtime_without_state_file_as_monitoring_weak(kanban_home, monkeypatch, tmp_path):
+    from hermes_cli import active_autonomy as aa
+
+    task_id = _create_task(title="missing state surface", assignee="alice")
+    _claim_task(task_id, worker_pid=424242)
+
+    telemetry_dir = tmp_path / "state" / "mina-task-telemetry"
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(telemetry_dir))
+    monkeypatch.setattr(
+        aa.runtime_watchdog,
+        "classify_task_runtime",
+        lambda conn, task_id: SimpleNamespace(
+            base_state="live",
+            reason_code="fresh_live_receipt",
+        ),
+    )
+
+    with kb.connect() as conn:
+        snapshot = aa.collect_board_snapshot(conn, stall_grace_seconds=0)
+
+    runtime = snapshot["runtime_telemetry"]
+    assert runtime["active_watchdog_counts"] == {"live": 1}
+    assert runtime["active_truth_counts"] == {"monitoring_weak": 1}
+    row = runtime["active_watchdog"][0]
+    assert row["task_id"] == task_id
+    assert row["telemetry_truth"] == "monitoring_weak"
+    assert row["telemetry_state_exists"] is False
+    assert row["telemetry_state_age_seconds"] is None
+
+
 def test_run_slash_board_health_json(kanban_home):
     out = kc.run_slash("create 'ship it' --assignee alice")
     assert "Created" in out

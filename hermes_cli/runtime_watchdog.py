@@ -3,8 +3,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 from typing import Any, Optional
 
+from hermes_constants import get_default_hermes_root
 from hermes_cli import kanban_db as kb
 from prototype.classify_runtime_state import ClassificationResult, Policy, classify_watchdog
 
@@ -19,6 +21,9 @@ AUTO_QUARANTINE_REASON_LABELS = {
     "reclaimed_then_zombie_active": "reclaim recurrence after zombie-active runtime",
 }
 AUTO_QUARANTINE_STREAK_THRESHOLD = 2
+TASK_TELEMETRY_STATE_DIR = "mina-task-telemetry"
+TELEMETRY_VERIFIED_ACTIVE = "telemetry_verified_active"
+MONITORING_WEAK = "monitoring_weak"
 
 
 def humanize_auto_quarantine_reason(reason_code: str | None) -> str | None:
@@ -86,6 +91,58 @@ def _probe_snapshot(current_run: kb.Run | None, owner_snapshot: dict[str, Any]) 
     }
 
 
+def task_telemetry_state_dir() -> Path:
+    configured = os.environ.get("HERMES_TASK_TELEMETRY_STATE_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return get_default_hermes_root() / "state" / TASK_TELEMETRY_STATE_DIR
+
+
+def write_task_telemetry_state(
+    *,
+    task_id: str,
+    result: ClassificationResult,
+    evidence: dict[str, Any],
+    now: datetime | None = None,
+) -> Path:
+    out_dir = task_telemetry_state_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    evaluated_at = (now or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z")
+    payload = {
+        "schema": "pm-agent-telemetry-control-plane-v0",
+        "task_id": task_id,
+        "evaluated_at": evaluated_at,
+        "classification": result.to_dict(),
+        "latest_live_receipt": evidence.get("latest_live_receipt"),
+        "probe_snapshot": evidence.get("probe_snapshot"),
+        "owner_snapshot": evidence.get("owner_snapshot"),
+        "board_snapshot": evidence.get("board_snapshot"),
+    }
+    out_path = out_dir / f"{task_id}.json"
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out_path
+
+
+def runtime_truth_label(
+    result: ClassificationResult | Any | None,
+    *,
+    telemetry_state_exists: bool,
+    telemetry_state_age_seconds: int | None,
+    state_freshness_seconds: int | None = None,
+) -> str:
+    base_state = getattr(result, "base_state", None)
+    if base_state == "zombie_active":
+        return "zombie_active"
+    if base_state == "probe_blind":
+        return "probe_blind"
+    if base_state in {"live", "stalled"}:
+        freshness_budget = int(state_freshness_seconds or Policy().live_receipt_freshness_seconds)
+        if telemetry_state_exists and telemetry_state_age_seconds is not None and telemetry_state_age_seconds <= freshness_budget:
+            return TELEMETRY_VERIFIED_ACTIVE
+        return MONITORING_WEAK
+    return str(base_state or "unknown")
+
+
 def collect_watchdog_evidence(conn, task_id: str) -> dict[str, Any]:
     task = kb.get_task(conn, task_id)
     if task is None:
@@ -144,16 +201,16 @@ def collect_watchdog_evidence(conn, task_id: str) -> dict[str, Any]:
     }
 
 
-def classify_task_runtime(
+def classify_task_runtime_with_evidence(
     conn,
     task_id: str,
     *,
     now: Optional[datetime] = None,
     policy: Optional[Policy] = None,
-) -> ClassificationResult:
+) -> tuple[ClassificationResult, dict[str, Any]]:
     evidence = collect_watchdog_evidence(conn, task_id)
     evaluated_at = now or datetime.now(timezone.utc)
-    return classify_watchdog(
+    result = classify_watchdog(
         active_run=evidence["active_run"],
         latest_live_receipt=evidence["latest_live_receipt"],
         probe_snapshot=evidence["probe_snapshot"],
@@ -163,6 +220,18 @@ def classify_task_runtime(
         policy=policy or Policy(),
         now=evaluated_at,
     )
+    return result, evidence
+
+
+def classify_task_runtime(
+    conn,
+    task_id: str,
+    *,
+    now: Optional[datetime] = None,
+    policy: Optional[Policy] = None,
+) -> ClassificationResult:
+    result, _ = classify_task_runtime_with_evidence(conn, task_id, now=now, policy=policy)
+    return result
 
 
 def _watchdog_state_streak(events: list[kb.Event], *, base_state: str) -> int:

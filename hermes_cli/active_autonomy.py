@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from hermes_cli import kanban_db as kb
@@ -128,6 +129,11 @@ def collect_board_snapshot(
         "quarantined": [],
         "orphaned": [],
     }
+    telemetry_active_rows: list[dict[str, Any]] = []
+    telemetry_state_counts: Counter[str] = Counter()
+    telemetry_truth_counts: Counter[str] = Counter()
+    telemetry_state_dir = runtime_watchdog.task_telemetry_state_dir()
+    telemetry_state_freshness_seconds = runtime_watchdog.Policy().live_receipt_freshness_seconds
 
     for task in tasks:
         quarantine = kb.get_task_quarantine(conn, task.id)
@@ -159,6 +165,34 @@ def collect_board_snapshot(
                     and (run_age_seconds is None or run_age_seconds >= ORPHAN_GRACE_SECONDS)
                 ):
                     grouped["orphaned"].append(task.id)
+
+                telemetry_state_counts[str(base_state or "unknown")] += 1
+                state_path = telemetry_state_dir / f"{task.id}.json"
+                state_exists = state_path.exists()
+                state_age_seconds = None
+                if state_exists:
+                    try:
+                        state_age_seconds = max(0, now_ts - int(state_path.stat().st_mtime))
+                    except Exception:
+                        state_age_seconds = None
+                truth_label = runtime_watchdog.runtime_truth_label(
+                    watchdog_result,
+                    telemetry_state_exists=state_exists,
+                    telemetry_state_age_seconds=state_age_seconds,
+                    state_freshness_seconds=telemetry_state_freshness_seconds,
+                )
+                telemetry_truth_counts[truth_label] += 1
+                telemetry_active_rows.append(
+                    {
+                        "task_id": task.id,
+                        "base_state": base_state,
+                        "reason_code": reason_code,
+                        "telemetry_truth": truth_label,
+                        "telemetry_state_path": str(state_path),
+                        "telemetry_state_exists": state_exists,
+                        "telemetry_state_age_seconds": state_age_seconds,
+                    }
+                )
             continue
 
         if task.status != "ready":
@@ -234,4 +268,11 @@ def collect_board_snapshot(
             "pm_action_recommended": bool(active_count == 0 and spawnable_ready_count > 0),
         },
         "latest_transition_at": latest_transition_at,
+        "runtime_telemetry": {
+            "state_dir": str(Path(telemetry_state_dir).expanduser()),
+            "state_freshness_seconds": int(telemetry_state_freshness_seconds),
+            "active_watchdog": telemetry_active_rows,
+            "active_watchdog_counts": dict(telemetry_state_counts),
+            "active_truth_counts": dict(telemetry_truth_counts),
+        },
     }
