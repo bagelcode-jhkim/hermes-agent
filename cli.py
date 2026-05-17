@@ -220,32 +220,13 @@ def _assistant_copy_text(content: Any) -> str:
 # Configuration Loading
 # =============================================================================
 
-def _load_prefill_messages(file_path: str) -> List[Dict[str, Any]]:
-    """Load ephemeral prefill messages from a JSON file.
-    
-    The file should contain a JSON array of {role, content} dicts, e.g.:
-        [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}]
-    
-    Relative paths are resolved from ~/.hermes/.
-    Returns an empty list if the path is empty or the file doesn't exist.
-    """
-    if not file_path:
-        return []
-    path = Path(file_path).expanduser()
-    if not path.is_absolute():
-        path = _hermes_home / path
-    if not path.exists():
-        logger.warning("Prefill messages file not found: %s", path)
-        return []
+def _load_prefill_messages(file_path: str, *, task_text: str = "") -> List[Dict[str, Any]]:
+    """Load ephemeral prefill messages, including runtime-prefill fallback logic."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, list):
-            logger.warning("Prefill messages file must contain a JSON array: %s", path)
-            return []
-        return data
+        from hermes_cli.runtime_prefill import load_prefill_messages_from_path
+        return load_prefill_messages_from_path(file_path, task_text=task_text)
     except Exception as e:
-        logger.warning("Failed to load prefill messages from %s: %s", path, e)
+        logger.warning("Failed to load prefill messages from %s: %s", file_path, e)
         return []
 
 
@@ -2717,9 +2698,13 @@ class HermesCLI:
         self.personalities = CLI_CONFIG["agent"].get("personalities", {})
         
         # Ephemeral prefill messages (few-shot priming, never persisted)
-        self.prefill_messages = _load_prefill_messages(
-            CLI_CONFIG["agent"].get("prefill_messages_file", "")
-        )
+        try:
+            from hermes_cli.runtime_prefill import resolve_runtime_prefill_messages
+            self.prefill_messages = resolve_runtime_prefill_messages(CLI_CONFIG)
+        except Exception:
+            self.prefill_messages = _load_prefill_messages(
+                CLI_CONFIG["agent"].get("prefill_messages_file", "")
+            )
         
         # Reasoning config (OpenRouter reasoning effort level)
         self.reasoning_config = _parse_reasoning_config(
@@ -4397,7 +4382,14 @@ class HermesCLI:
         route["request_overrides"] = overrides or None
         return route
 
-    def _init_agent(self, *, model_override: str = None, runtime_override: dict = None, request_overrides: dict | None = None) -> bool:
+    def _init_agent(
+        self,
+        *,
+        model_override: str = None,
+        runtime_override: dict = None,
+        request_overrides: dict | None = None,
+        task_text: str = "",
+    ) -> bool:
         """
         Initialize the agent on first use.
         When resuming a session, restores conversation history from SQLite.
@@ -4405,7 +4397,14 @@ class HermesCLI:
         Returns:
             bool: True if successful, False otherwise
         """
+        try:
+            from hermes_cli.runtime_prefill import resolve_runtime_prefill_messages
+            self.prefill_messages = resolve_runtime_prefill_messages(CLI_CONFIG, task_text=task_text)
+        except Exception as _prefill_exc:
+            logger.debug("runtime prefill resolution failed, keeping existing prefill: %s", _prefill_exc)
+
         if self.agent is not None:
+            self.agent.prefill_messages = self.prefill_messages or []
             return True
 
         if not self._ensure_runtime_credentials():
@@ -10800,6 +10799,7 @@ class HermesCLI:
             model_override=turn_route["model"],
             runtime_override=turn_route["runtime"],
             request_overrides=turn_route.get("request_overrides"),
+            task_text=message if isinstance(message, str) else "",
         ):
             return None
         

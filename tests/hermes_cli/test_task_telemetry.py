@@ -111,6 +111,27 @@ def test_emit_worker_task_receipt_preserves_first_history_receipt_for_same_run(m
     assert current["next_action"] == "keep going"
 
 
+
+def test_emit_worker_task_receipt_start_event_does_not_write_heartbeat_file(monkeypatch, tmp_path):
+    state_dir = tmp_path / "state" / "mina-task-telemetry"
+    monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(state_dir))
+
+    paths = emit_worker_task_receipt(
+        task_id="t_emit_start",
+        run_id="run-start",
+        status="running",
+        event_type="start",
+        state="starting",
+        next_action="worker booting",
+    )
+
+    current = json.loads(Path(paths["current"]).read_text(encoding="utf-8"))
+
+    assert current["last_heartbeat_at"] is None
+    assert not Path(paths["heartbeat"]).exists()
+
+
+
 def test_find_receipt_for_linear_issue_prefers_indexed_current_receipt_path(monkeypatch, tmp_path):
     state_dir = tmp_path / "state" / "mina-task-telemetry"
     monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(state_dir))

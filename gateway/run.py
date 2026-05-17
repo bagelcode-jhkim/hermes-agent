@@ -52,7 +52,9 @@ from typing import Dict, Optional, Any, List, Union
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
 from agent.async_utils import safe_schedule_threadsafe
 from agent.i18n import t
-from hermes_cli.config import cfg_get
+from hermes_cli.config import cfg_get, load_config
+from gateway.mini_router import select_mini_turn_profile, MiniTurnProfile
+from gateway.taste_runtime import load_taste_runtime_mode, select_taste_runtime_enrichment
 
 # --- Agent cache tuning ---------------------------------------------------
 # Bounds the per-session AIAgent cache to prevent unbounded growth in
@@ -1312,6 +1314,10 @@ class GatewayRunner:
         # Per-session reasoning effort overrides from /reasoning.
         # Key: session_key, Value: parsed reasoning config dict.
         self._session_reasoning_overrides: Dict[str, Dict[str, Any]] = {}
+        # One-way Hermes stickiness for the mini-router.
+        # Key: session_key, Value: "hermes_default" once a multi-turn foreground
+        # session has been established. Prevents mid-session flips to codex.
+        self._session_route_stickiness: Dict[str, str] = {}
         self._kanban_notifier_profile = self._active_profile_name()
         # Teams meeting pipeline runtime (bound later when msgraph_webhook adapter exists).
         self._teams_pipeline_runtime = None
@@ -2308,41 +2314,27 @@ class GatewayRunner:
         return True
 
     @staticmethod
-    def _load_prefill_messages() -> List[Dict[str, Any]]:
-        """Load ephemeral prefill messages from config or env var.
-        
-        Checks HERMES_PREFILL_MESSAGES_FILE env var first, then falls back to
-        the prefill_messages_file key in ~/.hermes/config.yaml.
-        Relative paths are resolved from ~/.hermes/.
-        """
-        file_path = os.getenv("HERMES_PREFILL_MESSAGES_FILE", "")
-        if not file_path:
-            try:
-                import yaml as _y
-                cfg_path = _hermes_home / "config.yaml"
-                if cfg_path.exists():
-                    with open(cfg_path, encoding="utf-8") as _f:
-                        cfg = _y.safe_load(_f) or {}
-                    file_path = cfg.get("prefill_messages_file", "")
-            except Exception:
-                pass
-        if not file_path:
-            return []
-        path = Path(file_path).expanduser()
-        if not path.is_absolute():
-            path = _hermes_home / path
-        if not path.exists():
-            logger.warning("Prefill messages file not found: %s", path)
-            return []
+    def _load_prefill_messages(task_text: str = "") -> List[Dict[str, Any]]:
+        """Load ephemeral prefill messages, including runtime-prefill fallback logic."""
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, list):
-                logger.warning("Prefill messages file must contain a JSON array: %s", path)
-                return []
-            return data
+            from hermes_cli.runtime_prefill import resolve_runtime_prefill_messages
+
+            cfg = load_config()
+            runtime_enrichment = None
+            if load_taste_runtime_mode(cfg) != "off" and str(task_text or "").strip():
+                runtime_enrichment = select_taste_runtime_enrichment(
+                    surface="general_reply",
+                    task_text=task_text,
+                    explicit_taste_signal="",
+                    lane_hint="",
+                )
+            return resolve_runtime_prefill_messages(
+                cfg,
+                task_text=task_text,
+                runtime_enrichment=runtime_enrichment,
+            )
         except Exception as e:
-            logger.warning("Failed to load prefill messages from %s: %s", path, e)
+            logger.warning("Failed to resolve prefill messages: %s", e)
             return []
 
     @staticmethod
@@ -2449,6 +2441,99 @@ class GatewayRunner:
             self._session_reasoning_overrides.pop(session_key, None)
         else:
             self._session_reasoning_overrides[session_key] = dict(reasoning_config)
+
+    # ------------------------------------------------------------------
+    # Mini-router helpers (v0 — shadow-only)
+    # ------------------------------------------------------------------
+
+    def _load_mini_router_mode(self) -> str:
+        """Return one of: off | shadow | limited_auto | broad_auto.
+
+        Priority:
+        1. env ``HERMES_MINI_ROUTER_MODE``
+        2. config ``agent.mini_router.mode``
+        3. default ``off``
+
+        Invalid values fall back to ``off``.
+        """
+        import os as _os
+
+        env_val = _os.getenv("HERMES_MINI_ROUTER_MODE", "").strip().lower()
+        if env_val in {"off", "shadow", "limited_auto", "broad_auto"}:
+            return env_val
+
+        cfg_val = ""
+        try:
+            import yaml as _y
+            cfg_path = _hermes_home / "config.yaml"
+            if cfg_path.exists():
+                with open(cfg_path, encoding="utf-8") as _f:
+                    cfg = _y.safe_load(_f) or {}
+                cfg_val = str(cfg_get(cfg, "agent", "mini_router", "mode", default="") or "").strip().lower()
+        except Exception:
+            pass
+
+        if cfg_val in {"off", "shadow", "limited_auto", "broad_auto"}:
+            return cfg_val
+        return "off"
+
+    def _apply_mini_turn_profile(
+        self,
+        *,
+        turn_route: dict,
+        reasoning_config: dict | None,
+        profile: "MiniTurnProfile",
+        session_key: str,
+        mini_router_mode: str,
+    ) -> tuple[dict, dict | None, bool]:
+        """Return (effective_turn_route, effective_reasoning_config, applied_runtime_change).
+
+        In v0 **shadow** mode nothing is actually mutated — the original
+        ``turn_route`` and ``reasoning_config`` are returned verbatim and
+        ``applied_runtime_change`` is always ``False``.
+
+        Future modes (``limited_auto``, ``broad_auto``) may mutate only
+        ``api_mode`` inside ``turn_route["runtime"]``, never provider,
+        model, base_url, or api_key.
+        """
+        # v0 shadow: log-only, no mutation
+        return turn_route, reasoning_config, False
+
+    def _log_mini_router_decision(
+        self,
+        *,
+        session_key: str,
+        mini_router_mode: str,
+        user_message: str,
+        turn_route_before: dict,
+        turn_route_after: dict,
+        reasoning_before: dict | None,
+        reasoning_after: dict | None,
+        profile: "MiniTurnProfile",
+        applied_runtime_change: bool,
+        history_len: int,
+        has_session_model_override: bool,
+        has_session_reasoning_override: bool,
+    ) -> None:
+        """Emit a structured shadow log entry for the mini-router decision."""
+        logger.info(
+            "mini_router.decision session=%s mode=%s provider=%s api_mode_before=%s api_mode_after=%s "
+            "runtime_choice=%s applied=%s confidence=%s history_len=%d "
+            "has_model_override=%s has_reasoning_override=%s reason_codes=%s message_preview=%s",
+            session_key,
+            mini_router_mode,
+            str(turn_route_before.get("runtime", {}).get("provider", "")),
+            str(turn_route_before.get("runtime", {}).get("api_mode", "")),
+            str(turn_route_after.get("runtime", {}).get("api_mode", "")),
+            profile.runtime_choice,
+            applied_runtime_change,
+            profile.confidence,
+            history_len,
+            has_session_model_override,
+            has_session_reasoning_override,
+            ",".join(profile.reason_codes),
+            (user_message[:120] + "...") if len(user_message) > 120 else user_message,
+        )
 
     @staticmethod
     def _load_service_tier() -> str | None:
@@ -14655,6 +14740,11 @@ class GatewayRunner:
                 e,
             )
 
+        # Mini-router stickiness must not survive a session boundary.
+        route_stickiness = getattr(self, "_session_route_stickiness", None)
+        if isinstance(route_stickiness, dict):
+            route_stickiness.pop(session_key, None)
+
     def _begin_session_run_generation(self, session_key: str) -> int:
         """Claim a fresh run generation token for ``session_key``.
 
@@ -15940,7 +16030,69 @@ class GatewayRunner:
                     log_message="interim_assistant_callback scheduling error",
                 )
 
+            current_prefill_messages = self._load_prefill_messages(
+                task_text=message if isinstance(message, str) else ""
+            )
+            self._prefill_messages = current_prefill_messages
             turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
+
+            # --- Mini-router shadow hook (v0) ---
+            # This hook runs only in the foreground main path. It selects a
+            # conservative turn profile and logs the decision in shadow mode,
+            # but does NOT mutate provider, model, base_url, or api_key.
+            mini_router_mode = self._load_mini_router_mode()
+            if mini_router_mode != "off":
+                _history_len = len(history or [])
+                _sticky = self._session_route_stickiness.get(session_key)
+                _has_model_ovr = session_key in getattr(self, "_session_model_overrides", {})
+                _has_reasoning_ovr = session_key in getattr(self, "_session_reasoning_overrides", {})
+                _provider = str(turn_route.get("runtime", {}).get("provider", ""))
+                _api_mode = str(turn_route.get("runtime", {}).get("api_mode", ""))
+
+                _profile = select_mini_turn_profile(
+                    user_message=message if isinstance(message, str) else "",
+                    provider=_provider,
+                    current_api_mode=_api_mode,
+                    history_len=_history_len,
+                    session_sticky_route=_sticky,
+                    has_session_model_override=_has_model_ovr,
+                    has_session_reasoning_override=_has_reasoning_ovr,
+                    enabled_toolsets=enabled_toolsets,
+                )
+
+                # In v0 shadow mode nothing is actually applied.
+                turn_route, effective_reasoning_config, applied_runtime_change = self._apply_mini_turn_profile(
+                    turn_route=turn_route,
+                    reasoning_config=reasoning_config,
+                    profile=_profile,
+                    session_key=session_key,
+                    mini_router_mode=mini_router_mode,
+                )
+
+                self._log_mini_router_decision(
+                    session_key=session_key,
+                    mini_router_mode=mini_router_mode,
+                    user_message=message if isinstance(message, str) else "",
+                    # NOTE: v0 shadow mode passes the same dict both before/after
+                    # because no mutation occurs. If future modes mutate the route
+                    # in place, capture a deep copy before applying changes so the
+                    # shadow log preserves a true before/after diff.
+                    turn_route_before=turn_route,
+                    turn_route_after=turn_route,
+                    reasoning_before=reasoning_config,
+                    reasoning_after=effective_reasoning_config,
+                    profile=_profile,
+                    applied_runtime_change=applied_runtime_change,
+                    history_len=_history_len,
+                    has_session_model_override=_has_model_ovr,
+                    has_session_reasoning_override=_has_reasoning_ovr,
+                )
+
+                # Update one-way Hermes stickiness for future turns only when
+                # this turn was actually classified as a Hermes/keep turn.
+                if _history_len > 0 and _sticky is None and _profile.runtime_choice == "keep":
+                    self._session_route_stickiness[session_key] = "hermes_default"
+            # --- End mini-router hook ---
 
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool
@@ -15960,6 +16112,7 @@ class GatewayRunner:
                     cached = _cache.get(session_key)
                     if cached and cached[1] == _sig:
                         agent = cached[0]
+                        agent.prefill_messages = current_prefill_messages or []
                         # Refresh LRU order so the cap enforcement evicts
                         # truly-oldest entries, not the one we just used.
                         if hasattr(_cache, "move_to_end"):
@@ -15981,7 +16134,11 @@ class GatewayRunner:
                     enabled_toolsets=enabled_toolsets,
                     disabled_toolsets=disabled_toolsets,
                     ephemeral_system_prompt=combined_ephemeral or None,
-                    prefill_messages=self._prefill_messages or None,
+                    prefill_messages=current_prefill_messages or None,
+                    # TODO(mini-router): when limited_auto/broad_auto starts
+                    # applying turn-local reasoning downshifts, pass
+                    # effective_reasoning_config here instead of the original
+                    # session reasoning_config.
                     reasoning_config=reasoning_config,
                     service_tier=self._service_tier,
                     request_overrides=turn_route.get("request_overrides"),

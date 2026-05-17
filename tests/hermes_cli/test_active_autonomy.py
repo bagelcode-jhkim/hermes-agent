@@ -147,6 +147,62 @@ def test_board_health_spawnable_ready_excludes_quarantined_unassigned_and_unknow
     assert snapshot["spawnable_ready"]["task_ids"] == [good]
 
 
+def test_board_health_splits_historical_quarantine_receipts_from_live_quarantine_holds(kanban_home):
+    from hermes_cli import active_autonomy as aa
+
+    live_quarantined = _create_task(title="live quarantined", assignee="alice")
+    historical_quarantined = _create_task(title="historical quarantined", assignee="alice")
+
+    with kb.connect() as conn:
+        assert kb.set_task_quarantine(
+            conn,
+            live_quarantined,
+            run_id=None,
+            reason_code="manual_hold",
+            clear_policy="manual_only",
+        )
+        assert kb.set_task_quarantine(
+            conn,
+            historical_quarantined,
+            run_id=None,
+            reason_code="manual_hold",
+            clear_policy="manual_only",
+        )
+        assert kb.archive_task(conn, historical_quarantined)
+        snapshot = aa.collect_board_snapshot(conn, stall_grace_seconds=0)
+
+    assert snapshot["counts"]["quarantined"] == 1
+    assert snapshot["counts"]["historical_quarantined"] == 1
+    assert snapshot["quarantined"]["task_ids"] == [live_quarantined]
+    assert snapshot["historical_quarantined"]["task_ids"] == [historical_quarantined]
+
+
+def test_board_health_text_output_surfaces_historical_quarantine_count(kanban_home):
+    live_quarantined = _create_task(title="live quarantined", assignee="alice")
+    historical_quarantined = _create_task(title="historical quarantined", assignee="alice")
+
+    with kb.connect() as conn:
+        assert kb.set_task_quarantine(
+            conn,
+            live_quarantined,
+            run_id=None,
+            reason_code="manual_hold",
+            clear_policy="manual_only",
+        )
+        assert kb.set_task_quarantine(
+            conn,
+            historical_quarantined,
+            run_id=None,
+            reason_code="manual_hold",
+            clear_policy="manual_only",
+        )
+        assert kb.archive_task(conn, historical_quarantined)
+
+    out = kc.run_slash("board-health --stall-grace-seconds 0")
+    assert "quarantined=1" in out
+    assert "historical_quarantined=1" in out
+
+
 def test_board_health_orphaned_state_dominates_when_running_task_runtime_is_pathological(kanban_home, monkeypatch):
     from hermes_cli import active_autonomy as aa
 
@@ -155,8 +211,11 @@ def test_board_health_orphaned_state_dominates_when_running_task_runtime_is_path
 
     monkeypatch.setattr(
         aa.runtime_watchdog,
-        "classify_task_runtime",
-        lambda conn, task_id: SimpleNamespace(base_state="zombie_active"),
+        "classify_task_runtime_with_evidence",
+        lambda conn, task_id: (
+            SimpleNamespace(base_state="zombie_active"),
+            {},
+        ),
     )
 
     with kb.connect() as conn:
@@ -182,8 +241,11 @@ def test_board_health_orphan_grace_prevents_false_positive_on_fresh_running_task
 
     monkeypatch.setattr(
         aa.runtime_watchdog,
-        "classify_task_runtime",
-        lambda conn, task_id: SimpleNamespace(base_state="stalled", reason_code="other_reason"),
+        "classify_task_runtime_with_evidence",
+        lambda conn, task_id: (
+            SimpleNamespace(base_state="stalled", reason_code="other_reason"),
+            {},
+        ),
     )
 
     with kb.connect() as conn:
@@ -202,10 +264,13 @@ def test_board_health_stale_but_owned_running_task_is_not_orphaned_after_grace(k
 
     monkeypatch.setattr(
         aa.runtime_watchdog,
-        "classify_task_runtime",
-        lambda conn, task_id: SimpleNamespace(
-            base_state="stalled",
-            reason_code="stale_live_receipt_owner_still_valid",
+        "classify_task_runtime_with_evidence",
+        lambda conn, task_id: (
+            SimpleNamespace(
+                base_state="stalled",
+                reason_code="stale_live_receipt_owner_still_valid",
+            ),
+            {},
         ),
     )
 
@@ -224,7 +289,7 @@ def test_board_health_stale_but_owned_running_task_is_not_orphaned_after_grace(k
     assert snapshot["counts"]["orphaned"] == 0
 
 
-def test_board_health_includes_runtime_telemetry_surface_for_active_tasks(kanban_home, monkeypatch, tmp_path):
+def test_board_health_emits_runtime_telemetry_state_for_active_tasks(kanban_home, monkeypatch, tmp_path):
     from hermes_cli import active_autonomy as aa
 
     task_id = _create_task(title="telemetry surface", assignee="alice")
@@ -232,23 +297,34 @@ def test_board_health_includes_runtime_telemetry_surface_for_active_tasks(kanban
 
     telemetry_dir = tmp_path / "state" / "mina-task-telemetry"
     telemetry_dir.mkdir(parents=True, exist_ok=True)
-    state_path = telemetry_dir / f"{task_id}.json"
-    state_path.write_text('{"schema":"pm-agent-telemetry-control-plane-v0"}', encoding="utf-8")
-
     monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(telemetry_dir))
+
     monkeypatch.setattr(
         aa.runtime_watchdog,
-        "classify_task_runtime",
-        lambda conn, task_id: SimpleNamespace(
-            base_state="live",
-            reason_code="fresh_live_receipt",
+        "classify_task_runtime_with_evidence",
+        lambda conn, task_id: (
+            SimpleNamespace(base_state="live", reason_code="fresh_live_receipt"),
+            {
+                "latest_live_receipt": {"task_id": task_id, "status": "running"},
+                "probe_snapshot": {"result": "ok"},
+                "owner_snapshot": {"valid": True},
+                "board_snapshot": {"claims_active": True},
+            },
         ),
     )
+
+    def _write_state(*, task_id, result, evidence, now=None):
+        state_path = telemetry_dir / f"{task_id}.json"
+        state_path.write_text('{"schema":"pm-agent-telemetry-control-plane-v0"}', encoding="utf-8")
+        return state_path
+
+    monkeypatch.setattr(aa.runtime_watchdog, "write_task_telemetry_state", _write_state)
 
     with kb.connect() as conn:
         snapshot = aa.collect_board_snapshot(conn, stall_grace_seconds=0)
 
     runtime = snapshot["runtime_telemetry"]
+    state_path = telemetry_dir / f"{task_id}.json"
     assert runtime["state_dir"] == str(telemetry_dir)
     assert runtime["state_freshness_seconds"] == 120
     assert runtime["active_watchdog_counts"] == {"live": 1}
@@ -264,7 +340,7 @@ def test_board_health_includes_runtime_telemetry_surface_for_active_tasks(kanban
     assert isinstance(row["telemetry_state_age_seconds"], int)
 
 
-def test_board_health_marks_live_runtime_without_state_file_as_monitoring_weak(kanban_home, monkeypatch, tmp_path):
+def test_board_health_marks_live_runtime_as_monitoring_weak_when_state_emit_fails(kanban_home, monkeypatch, tmp_path):
     from hermes_cli import active_autonomy as aa
 
     task_id = _create_task(title="missing state surface", assignee="alice")
@@ -276,11 +352,21 @@ def test_board_health_marks_live_runtime_without_state_file_as_monitoring_weak(k
     monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(telemetry_dir))
     monkeypatch.setattr(
         aa.runtime_watchdog,
-        "classify_task_runtime",
-        lambda conn, task_id: SimpleNamespace(
-            base_state="live",
-            reason_code="fresh_live_receipt",
+        "classify_task_runtime_with_evidence",
+        lambda conn, task_id: (
+            SimpleNamespace(base_state="live", reason_code="fresh_live_receipt"),
+            {
+                "latest_live_receipt": {"task_id": task_id, "status": "running"},
+                "probe_snapshot": {"result": "ok"},
+                "owner_snapshot": {"valid": True},
+                "board_snapshot": {"claims_active": True},
+            },
         ),
+    )
+    monkeypatch.setattr(
+        aa.runtime_watchdog,
+        "write_task_telemetry_state",
+        lambda **kwargs: (_ for _ in ()).throw(OSError("disk full")),
     )
 
     with kb.connect() as conn:

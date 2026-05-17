@@ -11,12 +11,14 @@ runs at a time if multiple processes overlap.
 import asyncio
 import concurrent.futures
 import contextvars
+import errno
 import json
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import time
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
 try:
@@ -37,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from hermes_constants import get_hermes_home
 from hermes_cli.config import load_config, _expand_env_vars
+from hermes_cli.runtime_prefill import resolve_runtime_prefill_messages
 from hermes_time import now as _hermes_now
 
 logger = logging.getLogger(__name__)
@@ -722,6 +725,31 @@ def _get_script_timeout() -> int:
     return _DEFAULT_SCRIPT_TIMEOUT
 
 
+def _is_spawn_exhaustion_error(exc: BaseException) -> bool:
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.EAGAIN:
+        return True
+    lowered = str(exc).lower()
+    return "resource temporarily unavailable" in lowered or "eagain" in lowered
+
+
+def _cron_script_spawn_retry_attempts() -> int:
+    try:
+        return max(1, int(float(os.getenv("HERMES_CRON_SCRIPT_SPAWN_RETRY_ATTEMPTS", "3"))))
+    except Exception:
+        return 3
+
+
+def _cron_script_spawn_retry_base_delay_seconds() -> float:
+    try:
+        return max(0.0, float(os.getenv("HERMES_CRON_SCRIPT_SPAWN_RETRY_BASE_DELAY_SECONDS", "0.5")))
+    except Exception:
+        return 0.5
+
+
+def _cron_script_spawn_retry_delay_seconds(attempt_index: int) -> float:
+    return _cron_script_spawn_retry_base_delay_seconds() * (2**attempt_index)
+
+
 def _run_job_script(script_path: str) -> tuple[bool, str]:
     """Execute a cron job's data-collection script and capture its output.
 
@@ -803,13 +831,28 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
         argv = [sys.executable, str(path)]
 
     try:
-        result = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            timeout=script_timeout,
-            cwd=str(path.parent),
-        )
+        last_error: BaseException | None = None
+        for attempt_index in range(_cron_script_spawn_retry_attempts()):
+            try:
+                result = subprocess.run(
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=script_timeout,
+                    cwd=str(path.parent),
+                )
+                break
+            except OSError as exc:
+                if not _is_spawn_exhaustion_error(exc):
+                    raise
+                last_error = exc
+                if attempt_index >= _cron_script_spawn_retry_attempts() - 1:
+                    raise
+                time.sleep(_cron_script_spawn_retry_delay_seconds(attempt_index))
+        else:
+            if last_error is not None:
+                raise last_error
+            return False, f"Script execution failed before launch: {path}"
         stdout = (result.stdout or "").strip()
         stderr = (result.stderr or "").strip()
 
@@ -834,6 +877,11 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
     except subprocess.TimeoutExpired:
         return False, f"Script timed out after {script_timeout}s: {path}"
     except Exception as exc:
+        if _is_spawn_exhaustion_error(exc):
+            return False, (
+                "Script execution failed after spawn retry budget "
+                f"(attempts={_cron_script_spawn_retry_attempts()} base_delay_seconds={_cron_script_spawn_retry_base_delay_seconds()}): {exc}"
+            )
         return False, f"Script execution failed: {exc}"
 
 
@@ -1350,22 +1398,12 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             effort = str(_cfg.get("agent", {}).get("reasoning_effort", "")).strip()
             reasoning_config = parse_reasoning_effort(effort)
 
-        # Prefill messages from env or config.yaml
-        prefill_messages = None
-        prefill_file = os.getenv("HERMES_PREFILL_MESSAGES_FILE", "") or _cfg.get("prefill_messages_file", "")
-        if prefill_file:
-            pfpath = Path(prefill_file).expanduser()
-            if not pfpath.is_absolute():
-                pfpath = _get_hermes_home() / pfpath
-            if pfpath.exists():
-                try:
-                    with open(pfpath, "r", encoding="utf-8") as _pf:
-                        prefill_messages = json.load(_pf)
-                    if not isinstance(prefill_messages, list):
-                        prefill_messages = None
-                except Exception as e:
-                    logger.warning("Job '%s': failed to parse prefill messages file '%s': %s", job_id, pfpath, e)
-                    prefill_messages = None
+        # Prefill messages from env/config or runtime selector.
+        try:
+            prefill_messages = resolve_runtime_prefill_messages(_cfg, task_text=prompt)
+        except Exception as e:
+            logger.warning("Job '%s': failed to resolve runtime prefill: %s", job_id, e)
+            prefill_messages = None
 
         # Max iterations
         max_iterations = _cfg.get("agent", {}).get("max_turns") or _cfg.get("max_turns") or 90

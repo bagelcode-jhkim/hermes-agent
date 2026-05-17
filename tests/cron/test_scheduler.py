@@ -2108,6 +2108,61 @@ class TestRunJobWakeGate:
         agent_cls.assert_called_once()
 
 
+class TestRunJobScriptSpawnRetry:
+    def test_retries_spawn_exhaustion_before_succeeding(self, monkeypatch, tmp_path):
+        import cron.scheduler as scheduler
+
+        scripts_dir = tmp_path / "scripts"
+        scripts_dir.mkdir()
+        (scripts_dir / "probe.py").write_text("print('ok')\n")
+
+        monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr(scheduler, "_get_script_timeout", lambda: 30)
+        monkeypatch.setattr(scheduler, "_cron_script_spawn_retry_attempts", lambda: 3)
+
+        attempts = []
+        sleeps = []
+
+        def fake_run(argv, **kwargs):
+            attempts.append(argv)
+            if len(attempts) < 3:
+                raise BlockingIOError(35, "Resource temporarily unavailable")
+            return MagicMock(returncode=0, stdout="ok\n", stderr="")
+
+        monkeypatch.setattr(scheduler.subprocess, "run", fake_run)
+        monkeypatch.setattr(scheduler.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+        success, output = scheduler._run_job_script("probe.py")
+
+        assert success is True
+        assert output == "ok"
+        assert len(attempts) == 3
+        assert sleeps == [
+            scheduler._cron_script_spawn_retry_delay_seconds(0),
+            scheduler._cron_script_spawn_retry_delay_seconds(1),
+        ]
+
+    def test_reports_precise_spawn_exhaustion_after_retry_budget(self, monkeypatch, tmp_path):
+        import cron.scheduler as scheduler
+
+        scripts_dir = tmp_path / "scripts"
+        scripts_dir.mkdir()
+        (scripts_dir / "probe.py").write_text("print('ok')\n")
+
+        monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr(scheduler, "_get_script_timeout", lambda: 30)
+        monkeypatch.setattr(scheduler, "_cron_script_spawn_retry_attempts", lambda: 3)
+        monkeypatch.setattr(scheduler.subprocess, "run", lambda *args, **kwargs: (_ for _ in ()).throw(BlockingIOError(35, "Resource temporarily unavailable")))
+        monkeypatch.setattr(scheduler.time, "sleep", lambda seconds: None)
+
+        success, output = scheduler._run_job_script("probe.py")
+
+        assert success is False
+        assert "Script execution failed after spawn retry budget" in output
+        assert "attempts=3" in output
+        assert "Resource temporarily unavailable" in output
+
+
 class TestBuildJobPromptMissingSkill:
     """Verify that a missing skill logs a warning and does not crash the job."""
 

@@ -31,9 +31,12 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import subprocess
+import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
@@ -167,6 +170,11 @@ class WebhookAdapter(BasePlatformAdapter):
                     f"INSECURE_NO_AUTH is for local testing only. "
                     f"Refusing to start to prevent accidental exposure."
                 )
+            if route.get("deliver_only") and route.get("script"):
+                raise ValueError(
+                    f"[webhook] Route '{name}' cannot set both deliver_only=true and script. "
+                    f"Choose direct delivery or script mode, not both."
+                )
             # deliver_only routes bypass the agent — the POST body becomes a
             # direct push notification via the configured delivery target.
             # Validate up-front so misconfiguration surfaces at startup rather
@@ -178,6 +186,12 @@ class WebhookAdapter(BasePlatformAdapter):
                         f"[webhook] Route '{name}' has deliver_only=true but "
                         f"deliver is '{deliver}'. Direct delivery requires a "
                         f"real target (telegram, discord, slack, github_comment, etc.)."
+                    )
+            if route.get("script"):
+                script_path = self._resolve_script_path(route.get("script") or "")
+                if not script_path.exists():
+                    raise ValueError(
+                        f"[webhook] Route '{name}' script not found: {script_path}"
                     )
 
         app = web.Application()
@@ -468,6 +482,90 @@ class WebhookAdapter(BasePlatformAdapter):
             )
         self._seen_deliveries[delivery_id] = now
 
+        # ── Script mode (no agent) ───────────────────────────────
+        # Deterministic webhook handlers can bypass the agent entirely and
+        # run a local script, reusing the same auth/rate-limit/idempotency
+        # envelope as agent routes. Non-empty stdout is delivered/logged;
+        # empty stdout is treated as a silent success.
+        if route_config.get("script"):
+            delivery = {
+                "deliver": route_config.get("deliver", "log"),
+                "deliver_extra": self._render_delivery_extra(
+                    route_config.get("deliver_extra", {}), payload
+                ),
+                "payload": payload,
+            }
+            logger.info(
+                "[webhook] script route=%s event=%s target=%s delivery=%s",
+                route_name,
+                event_type,
+                delivery["deliver"],
+                delivery_id,
+            )
+            try:
+                output = await self._run_route_script(
+                    route_config.get("script", ""),
+                    payload,
+                    route_name=route_name,
+                    event_type=event_type,
+                    delivery_id=delivery_id,
+                    workdir=route_config.get("workdir"),
+                )
+            except Exception:
+                logger.exception(
+                    "[webhook] script route failed route=%s delivery=%s",
+                    route_name,
+                    delivery_id,
+                )
+                return web.json_response(
+                    {"status": "error", "error": "Script failed", "delivery_id": delivery_id},
+                    status=502,
+                )
+
+            if not output.strip():
+                return web.json_response(
+                    {
+                        "status": "silent",
+                        "route": route_name,
+                        "delivery_id": delivery_id,
+                    },
+                    status=200,
+                )
+
+            try:
+                result = await self._direct_deliver(output, delivery)
+            except Exception:
+                logger.exception(
+                    "[webhook] script delivery failed route=%s delivery=%s",
+                    route_name,
+                    delivery_id,
+                )
+                return web.json_response(
+                    {"status": "error", "error": "Delivery failed", "delivery_id": delivery_id},
+                    status=502,
+                )
+
+            if result.success:
+                return web.json_response(
+                    {
+                        "status": "processed",
+                        "route": route_name,
+                        "target": delivery["deliver"],
+                        "delivery_id": delivery_id,
+                    },
+                    status=200,
+                )
+            logger.warning(
+                "[webhook] script target rejected route=%s target=%s error=%s",
+                route_name,
+                delivery["deliver"],
+                result.error,
+            )
+            return web.json_response(
+                {"status": "error", "error": "Delivery failed", "delivery_id": delivery_id},
+                status=502,
+            )
+
         # ── Direct delivery mode (deliver_only) ─────────────────
         # Skip the agent entirely — the rendered prompt IS the message we
         # deliver.  Use case: external services (Supabase, monitoring,
@@ -682,6 +780,85 @@ class WebhookAdapter(BasePlatformAdapter):
             else:
                 rendered[key] = value
         return rendered
+
+    def _resolve_script_path(self, script: str) -> Path:
+        """Resolve a webhook script path.
+
+        Relative paths resolve under ``~/.hermes/scripts/`` so webhook routes
+        can use the same local-ops convention as cron jobs.
+        """
+        raw = (script or "").strip()
+        if not raw:
+            raise ValueError("webhook script path is empty")
+        path = Path(raw).expanduser()
+        if path.is_absolute():
+            return path
+        from hermes_constants import get_hermes_home
+
+        return get_hermes_home() / "scripts" / raw
+
+    async def _run_route_script(
+        self,
+        script: str,
+        payload: dict,
+        *,
+        route_name: str,
+        event_type: str,
+        delivery_id: str,
+        workdir: Optional[str] = None,
+    ) -> str:
+        """Execute a deterministic webhook handler script with JSON on stdin."""
+        script_path = self._resolve_script_path(script)
+        if not script_path.exists():
+            raise FileNotFoundError(f"Webhook script not found: {script_path}")
+
+        suffix = script_path.suffix.lower()
+        if suffix in {".sh", ".bash"}:
+            cmd = ["bash", str(script_path)]
+        else:
+            cmd = [sys.executable, str(script_path)]
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "HERMES_WEBHOOK_ROUTE": route_name,
+                "HERMES_WEBHOOK_EVENT": event_type,
+                "HERMES_WEBHOOK_DELIVERY_ID": delivery_id,
+            }
+        )
+        cwd = str(Path(workdir).expanduser()) if workdir else None
+        stdin_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        proc: Any = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=30)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            raise
+        output = stdout.decode("utf-8", errors="replace").strip()
+        err_text = stderr.decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            detail = err_text or output or f"exit {proc.returncode}"
+            raise RuntimeError(detail)
+        if err_text:
+            logger.info(
+                "[webhook] script stderr route=%s delivery=%s: %s",
+                route_name,
+                delivery_id,
+                err_text[:400],
+            )
+        return output
 
     # ------------------------------------------------------------------
     # Response delivery

@@ -140,8 +140,16 @@ def _get_backend() -> str:
     keys manually without running setup.
     """
     configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured in {"parallel", "firecrawl", "tavily", "exa", "searxng", "brave-free", "ddgs"}:
-        return configured
+    if configured:
+        try:
+            from agent.web_search_registry import get_provider as _wsp_get_provider
+
+            if _wsp_get_provider(configured) is not None:
+                return configured
+        except Exception:
+            pass
+        if configured in {"parallel", "firecrawl", "tavily", "exa", "searxng", "brave-free", "ddgs"}:
+            return configured
 
     # Fallback for manual / legacy config — pick the highest-priority
     # available backend. Firecrawl also counts as available when the managed
@@ -169,11 +177,12 @@ def _get_search_backend() -> str:
 
     Selection priority:
     1. ``web.search_backend`` (per-capability override)
-    2. ``web.backend`` (shared fallback — existing behavior)
-    3. Auto-detect from env vars
+    2. ``web.backend`` (shared fallback)
+    3. Registry resolution for the search capability
+    4. Legacy env-var auto-detect
 
     This enables using different providers for search vs extract
-    (e.g. SearXNG for search + Firecrawl for extract).
+    (e.g. TinyFish for search + Firecrawl for extract).
     """
     return _get_capability_backend("search")
 
@@ -183,8 +192,9 @@ def _get_extract_backend() -> str:
 
     Selection priority:
     1. ``web.extract_backend`` (per-capability override)
-    2. ``web.backend`` (shared fallback — existing behavior)
-    3. Auto-detect from env vars
+    2. ``web.backend`` (shared fallback)
+    3. Registry resolution for the extract capability
+    4. Legacy env-var auto-detect
     """
     return _get_capability_backend("extract")
 
@@ -192,13 +202,41 @@ def _get_extract_backend() -> str:
 def _get_capability_backend(capability: str) -> str:
     """Shared helper for per-capability backend selection.
 
-    Reads ``web.{capability}_backend`` from config; if set and available,
-    uses it. Otherwise falls through to the shared ``_get_backend()``.
+    Returns the explicit configured backend name verbatim when present so the
+    registry/tool layer can surface capability mismatches and provider-specific
+    credential errors. With no explicit config, it asks the web-search
+    registry for the active provider for that capability, then falls back to
+    the legacy env-var detector.
     """
     cfg = _load_web_config()
     specific = (cfg.get(f"{capability}_backend") or "").lower().strip()
-    if specific and _is_backend_available(specific):
+    if specific:
         return specific
+
+    shared = (cfg.get("backend") or "").lower().strip()
+    if shared:
+        return shared
+
+    try:
+        if capability == "search":
+            from agent.web_search_registry import get_active_search_provider
+
+            provider = get_active_search_provider()
+        elif capability == "extract":
+            from agent.web_search_registry import get_active_extract_provider
+
+            provider = get_active_extract_provider()
+        elif capability == "crawl":
+            from agent.web_search_registry import get_active_crawl_provider
+
+            provider = get_active_crawl_provider()
+        else:
+            provider = None
+        if provider is not None:
+            return provider.name
+    except Exception:
+        pass
+
     return _get_backend()
 
 
@@ -218,6 +256,14 @@ def _is_backend_available(backend: str) -> bool:
         return _has_env("BRAVE_SEARCH_API_KEY")
     if backend == "ddgs":
         return _ddgs_package_importable()
+    try:
+        from agent.web_search_registry import get_provider as _wsp_get_provider
+
+        provider = _wsp_get_provider(backend)
+        if provider is not None:
+            return provider.is_available()
+    except Exception:
+        pass
     return False
 
 
@@ -1357,11 +1403,11 @@ async def web_crawl_tool(
 def check_web_api_key() -> bool:
     """Check whether the configured web backend is available."""
     configured = _load_web_config().get("backend", "").lower().strip()
-    if configured in {"exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs"}:
+    if configured:
         return _is_backend_available(configured)
     return any(
         _is_backend_available(backend)
-        for backend in ("exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs")
+        for backend in ("tinyfish", "exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs")
     )
 
 

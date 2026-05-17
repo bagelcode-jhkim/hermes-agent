@@ -12,6 +12,7 @@ from hermes_cli.profiles import profile_exists
 
 ORPHANED_RUNTIME_STATES = {"stalled", "probe_blind", "zombie_active"}
 ORPHAN_GRACE_SECONDS = 120
+TERMINAL_TASK_STATUSES = {"done", "archived"}
 STALL_RELEVANT_EVENT_KINDS = (
     "created",
     "assigned",
@@ -68,11 +69,30 @@ def _latest_ready_created_at(tasks: list[kb.Task]) -> int | None:
     return _task_timestamp(*values)
 
 
-def _runtime_watchdog_result(conn: sqlite3.Connection, task_id: str) -> Any | None:
+def _runtime_watchdog_observation(
+    conn: sqlite3.Connection,
+    task_id: str,
+) -> tuple[Any | None, Path | None]:
     try:
-        return runtime_watchdog.classify_task_runtime(conn, task_id)
+        result, evidence = runtime_watchdog.classify_task_runtime_with_evidence(conn, task_id)
     except Exception:
-        return None
+        return None, None
+
+    state_path: Path | None = None
+    try:
+        state_path = runtime_watchdog.write_task_telemetry_state(
+            task_id=task_id,
+            result=result,
+            evidence=evidence,
+        )
+    except Exception:
+        state_path = None
+    return result, state_path
+
+
+def _runtime_watchdog_result(conn: sqlite3.Connection, task_id: str) -> Any | None:
+    result, _ = _runtime_watchdog_observation(conn, task_id)
+    return result
 
 
 def _runtime_base_state(conn: sqlite3.Connection, task_id: str) -> str | None:
@@ -127,6 +147,7 @@ def collect_board_snapshot(
         "spawnable_ready": [],
         "blocked": [],
         "quarantined": [],
+        "historical_quarantined": [],
         "orphaned": [],
     }
     telemetry_active_rows: list[dict[str, Any]] = []
@@ -138,7 +159,8 @@ def collect_board_snapshot(
     for task in tasks:
         quarantine = kb.get_task_quarantine(conn, task.id)
         if quarantine:
-            grouped["quarantined"].append(task.id)
+            target_group = "historical_quarantined" if task.status in TERMINAL_TASK_STATUSES else "quarantined"
+            grouped[target_group].append(task.id)
 
         if task.status == "blocked":
             grouped["blocked"].append(task.id)
@@ -152,7 +174,7 @@ def collect_board_snapshot(
                 run_age_seconds = (
                     max(0, now_ts - int(run_started_at)) if run_started_at is not None else None
                 )
-                watchdog_result = _runtime_watchdog_result(conn, task.id)
+                watchdog_result, emitted_state_path = _runtime_watchdog_observation(conn, task.id)
                 base_state = getattr(watchdog_result, "base_state", None) if watchdog_result is not None else None
                 reason_code = getattr(watchdog_result, "reason_code", None) if watchdog_result is not None else None
                 stale_but_owned = (
@@ -167,7 +189,7 @@ def collect_board_snapshot(
                     grouped["orphaned"].append(task.id)
 
                 telemetry_state_counts[str(base_state or "unknown")] += 1
-                state_path = telemetry_state_dir / f"{task.id}.json"
+                state_path = emitted_state_path or (telemetry_state_dir / f"{task.id}.json")
                 state_exists = state_path.exists()
                 state_age_seconds = None
                 if state_exists:
@@ -212,6 +234,7 @@ def collect_board_snapshot(
     blocked_count = len(grouped["blocked"])
     orphaned_count = len(grouped["orphaned"])
     quarantined_count = len(grouped["quarantined"])
+    historical_quarantined_count = len(grouped["historical_quarantined"])
 
     stall_reference_at = latest_transition_at or _latest_ready_created_at(tasks)
     stall_age_seconds = (
@@ -250,6 +273,7 @@ def collect_board_snapshot(
             "archived": int(counts.get("archived", 0)),
             "spawnable_ready": spawnable_ready_count,
             "quarantined": quarantined_count,
+            "historical_quarantined": historical_quarantined_count,
             "orphaned": orphaned_count,
             "total": len(tasks),
         },
@@ -257,6 +281,7 @@ def collect_board_snapshot(
         "spawnable_ready": {"task_ids": grouped["spawnable_ready"]},
         "blocked": {"task_ids": grouped["blocked"]},
         "quarantined": {"task_ids": grouped["quarantined"]},
+        "historical_quarantined": {"task_ids": grouped["historical_quarantined"]},
         "orphaned": {"task_ids": grouped["orphaned"]},
         "stall": {
             "is_stalled": is_stalled,

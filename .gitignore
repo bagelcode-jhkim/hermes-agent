@@ -73,3 +73,7 @@ models-dev-upstream/
 hermes_cli/tui_dist/*
 hermes_cli/scripts/
 docs/superpowers/*
+
+# Generated smoke telemetry artifacts
+smoke/telemetry-smoke-report.json
+smoke/telemetry-state/

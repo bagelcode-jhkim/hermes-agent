@@ -1188,6 +1188,7 @@ def _cmd_board_health(args: argparse.Namespace) -> int:
         f"spawnable_ready={counts['spawnable_ready']} "
         f"blocked={counts['blocked']} "
         f"quarantined={counts['quarantined']} "
+        f"historical_quarantined={counts.get('historical_quarantined', 0)} "
         f"orphaned={counts['orphaned']}"
     )
     stall = snapshot["stall"]

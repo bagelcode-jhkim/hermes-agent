@@ -87,6 +87,7 @@ from gateway.platforms.telegram_network import (
     discover_fallback_ips,
     parse_fallback_ip_env,
 )
+from gateway.taste_runtime import load_taste_runtime_mode, rerank_options_for_choice_surface, write_taste_shadow_log
 from utils import atomic_replace
 
 _TELEGRAM_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -1819,7 +1820,14 @@ class TelegramAdapter(BasePlatformAdapter):
                     quick_action_markup = metadata_reply_markup
                 elif self._should_attach_quick_actions(metadata, i, len(chunks)):
                     quick_action_token = uuid.uuid4().hex[:10]
-                    quick_action_markup = self._quick_action_keyboard(quick_action_token)
+                    quick_actions_meta = metadata.get("quick_actions") if isinstance(metadata, dict) else {}
+                    contextual_action = None
+                    if isinstance(quick_actions_meta, dict):
+                        contextual_action = quick_actions_meta.get("contextual_action")
+                    quick_action_markup = self._quick_action_keyboard(
+                        quick_action_token,
+                        contextual_action=str(contextual_action).strip().lower() or None,
+                    )
 
                 msg = None
                 for _send_attempt in range(3):
@@ -2489,15 +2497,15 @@ class TelegramAdapter(BasePlatformAdapter):
 
     @staticmethod
     def _quick_action_routing_candidate(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Return a conservative routing candidate for Save/Todo actions.
+        """Return a conservative routing candidate for v2 backlog/wiki actions.
 
         This intentionally does not mutate Cortex, Kanban, or brain-sync directly.
-        Quick Actions are low-friction capture surfaces; v1 turns clicks into
+        Quick Actions are low-friction capture surfaces; v2 turns clicks into
         structured, inspectable routing candidates so later workers can promote
         only high-signal items and avoid memory/todo pollution.
         """
         action = str(record.get("action") or "").strip().lower()
-        if action not in {"save", "todo"}:
+        if action not in {"backlog", "wiki_candidate"}:
             return None
 
         content = str(record.get("content") or "")
@@ -2509,7 +2517,7 @@ class TelegramAdapter(BasePlatformAdapter):
             "status": "candidate",
             "title": TelegramAdapter._quick_action_title(
                 content,
-                default="Saved Telegram response" if action == "save" else "Telegram todo candidate",
+                default="Brain-sync wiki candidate" if action == "wiki_candidate" else "Telegram backlog candidate",
             ),
             "content": content,
             "source": source,
@@ -2520,7 +2528,7 @@ class TelegramAdapter(BasePlatformAdapter):
             "captured_at": record.get("recorded_at"),
         }
 
-        if action == "todo":
+        if action == "backlog":
             priority = "P1" if any(mark in lowered for mark in ("p0", "urgent", "바로", "즉시", "critical")) else "P2"
             source_key = f"telegram:{base.get('chat_id') or ''}:{base.get('thread_id') or ''}:{base.get('message_id') or ''}".rstrip(":")
             base.update({
@@ -2537,22 +2545,14 @@ class TelegramAdapter(BasePlatformAdapter):
             })
             return base
 
-        memory_type = "context"
-        if any(mark in lowered for mark in ("decision", "결정", "정하기", "recommendation", "추천")):
-            memory_type = "decision"
-        elif any(mark in lowered for mark in ("discovery", "발견", "verified", "검증", "evidence")):
-            memory_type = "discovery"
-        recommended_targets = ["cortex_memory"]
-        if len(content) > 800 or any(mark in lowered for mark in ("brain-sync", "wiki", "canonical", "synthesis", "종합")):
-            recommended_targets.append("brain_sync_wiki_candidate")
         base.update({
-            "recommended_targets": recommended_targets,
+            "recommended_targets": ["brain_sync_wiki_candidate"],
             "source_key": f"telegram:{base.get('chat_id') or ''}:{base.get('thread_id') or ''}:{base.get('message_id') or ''}".rstrip(":"),
-            "memory": {
-                "project": "hermes",
-                "type": memory_type,
+            "wiki": {
+                "project": "brain-sync",
+                "kind": "candidate",
             },
-            "next_gate": "promote_or_discard",
+            "next_gate": "review_or_execute",
         })
         return base
 
@@ -2577,11 +2577,11 @@ class TelegramAdapter(BasePlatformAdapter):
         }
         with (out_dir / "actions.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        if action == "todo":
+        if action == "backlog":
             with (out_dir / "todos.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        elif action == "save":
-            with (out_dir / "saved_responses.jsonl").open("a", encoding="utf-8") as f:
+        elif action == "wiki_candidate":
+            with (out_dir / "wiki_candidates.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
         candidate = self._quick_action_routing_candidate(record)
@@ -2593,31 +2593,38 @@ class TelegramAdapter(BasePlatformAdapter):
     @staticmethod
     def _quick_action_confirmation_text(action: str, candidate: Optional[Dict[str, Any]]) -> Optional[str]:
         """Return a persistent Telegram confirmation for captured Quick Actions."""
-        if action not in {"save", "todo"} or not candidate:
+        if action not in {"wiki_candidate", "backlog"} or not candidate:
             return None
         title = str(candidate.get("title") or "Captured").strip()
         if len(title) > 80:
             title = title[:77].rstrip() + "…"
         targets = candidate.get("recommended_targets") or []
         target_text = ", ".join(str(t) for t in targets) if targets else "candidate"
-        if action == "save":
-            return f"💾 Saved as routing candidate\n- Title: {title}\n- Target: {target_text}"
+        if action == "wiki_candidate":
+            return f"📝 위키후보로 저장\n- Title: {title}\n- Target: {target_text}"
         todo = candidate.get("todo") if isinstance(candidate.get("todo"), dict) else {}
         priority = str(todo.get("priority") or "P2")
-        return f"☑️ Todo captured as routing candidate\n- Title: {title}\n- Target: {target_text}\n- Priority: {priority}"
+        return f"📥 후속잡기 후보로 등록\n- Title: {title}\n- Target: {target_text}\n- Priority: {priority}"
 
     @staticmethod
-    def _quick_action_keyboard(token: str):
-        return InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("💾 Save", callback_data=f"qa:{token}:save"),
-                InlineKeyboardButton("☑️ Todo", callback_data=f"qa:{token}:todo"),
-            ],
-            [
-                InlineKeyboardButton("🧑‍💻 Delegate", callback_data=f"qa:{token}:delegate"),
-                InlineKeyboardButton("✕ Discard", callback_data=f"qa:{token}:discard"),
-            ],
-        ])
+    def _quick_action_keyboard(token: str, contextual_action: Optional[str] = None):
+        contextual_labels = {
+            "wiki_candidate": "위키후보",
+            "decompose": "쪼개기",
+            "verify": "검증해",
+            "compress": "짧게",
+            "deepen": "더깊게",
+        }
+        buttons = [[
+            InlineKeyboardButton("맡겨", callback_data=f"qa:{token}:delegate"),
+            InlineKeyboardButton("후속잡기", callback_data=f"qa:{token}:backlog"),
+        ]]
+        label = contextual_labels.get(str(contextual_action or "").strip().lower())
+        if label:
+            buttons.append([
+                InlineKeyboardButton(label, callback_data=f"qa:{token}:{str(contextual_action).strip().lower()}"),
+            ])
+        return InlineKeyboardMarkup(buttons)
 
     @staticmethod
     def _quick_action_review_keyboard(rows: list[Dict[str, Any]]):
@@ -2665,14 +2672,19 @@ class TelegramAdapter(BasePlatformAdapter):
     def _build_quick_action_payload(self, *, token: str, chat_id: str, content: str, metadata: Optional[Dict[str, Any]], message_id: Optional[str] = None) -> Dict[str, Any]:
         """Build the persisted payload for a sent assistant-response Quick Action."""
         metadata = metadata or {}
-        source = metadata.get("quick_actions", {}).get("source") if isinstance(metadata.get("quick_actions"), dict) else {}
+        quick_actions_meta = metadata.get("quick_actions") if isinstance(metadata.get("quick_actions"), dict) else {}
+        source = quick_actions_meta.get("source") if isinstance(quick_actions_meta, dict) else {}
         return {
             "token": str(token),
             "chat_id": str(chat_id),
             "thread_id": str(self._metadata_thread_id(metadata) or ""),
             "message_id": str(message_id or ""),
-            "content": str((metadata.get("quick_actions", {}) or {}).get("content") or content),
+            "content": str((quick_actions_meta or {}).get("content") or content),
             "source": source or {},
+            "version": int((quick_actions_meta or {}).get("version") or 2),
+            "mode": str((quick_actions_meta or {}).get("mode") or "mixed_fixed_contextual"),
+            "surface_type": str((quick_actions_meta or {}).get("surface_type") or "quick_action_candidate"),
+            "contextual_action": str((quick_actions_meta or {}).get("contextual_action") or "").strip().lower() or None,
         }
 
     @staticmethod
@@ -2811,7 +2823,7 @@ class TelegramAdapter(BasePlatformAdapter):
             await query.answer(text="Invalid quick action.")
             return
         _, token, action = parts
-        if action not in {"save", "todo", "delegate", "discard"}:
+        if action not in {"delegate", "backlog", "wiki_candidate", "decompose", "verify", "compress", "deepen"}:
             await query.answer(text="Unknown quick action.")
             return
 
@@ -2839,9 +2851,18 @@ class TelegramAdapter(BasePlatformAdapter):
 
         user_display = getattr(query.from_user, "first_name", "User")
         confirmation_text = None
-        if action == "discard":
-            await query.answer(text="Dismissed")
-        else:
+        capture_actions = {"backlog", "wiki_candidate"}
+        label_map = {
+            "delegate": "🧑‍💻 맡겨 진행",
+            "backlog": "📥 후속잡기 등록",
+            "wiki_candidate": "📝 위키후보 저장",
+            "decompose": "🧩 쪼개기",
+            "verify": "🔎 검증해",
+            "compress": "✂️ 짧게",
+            "deepen": "🔬 더깊게",
+        }
+        await query.answer(text=label_map.get(action, "Recorded"))
+        if action in capture_actions:
             candidate = self._record_quick_action(
                 token=token,
                 action=action,
@@ -2850,12 +2871,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 user_name=str(user_display),
             )
             confirmation_text = self._quick_action_confirmation_text(action, candidate)
-            label_map = {
-                "save": "💾 Saved",
-                "todo": "☑️ Todo captured",
-                "delegate": "🧑‍💻 Delegating follow-up",
-            }
-            await query.answer(text=label_map.get(action, "Recorded"))
+        else:
+            candidate = None
 
         try:
             await query.edit_message_reply_markup(reply_markup=None)
@@ -2884,7 +2901,7 @@ class TelegramAdapter(BasePlatformAdapter):
                     self._set_telegram_flood_cooldown(wait)
                 logger.debug("[%s] Failed to send Quick Action confirmation", self.name, exc_info=True)
 
-        if action == "delegate":
+        if action in {"delegate", "decompose", "verify", "compress", "deepen"}:
             try:
                 from gateway.platforms.base import MessageEvent, MessageType
                 from gateway.session import SessionSource
@@ -2899,11 +2916,34 @@ class TelegramAdapter(BasePlatformAdapter):
                     chat_type=str(src.get("chat_type") or query_chat_type or ""),
                     thread_id=str(payload.get("thread_id") or query_thread_id or "") or None,
                 )
+                action_prompts = {
+                    "delegate": (
+                        "Telegram Quick Action: delegate a follow-up from the previous assistant reply.",
+                        "Continue autonomously with the most useful next action. If there is no useful follow-up, say so briefly.",
+                    ),
+                    "decompose": (
+                        "Telegram Quick Action: decompose a follow-up from the previous assistant reply.",
+                        "Break the next work into the smallest useful bounded steps, then continue with the highest-leverage first step.",
+                    ),
+                    "verify": (
+                        "Telegram Quick Action: verify a follow-up from the previous assistant reply.",
+                        "Focus on tool-grounded verification of the key claims, assumptions, or next steps. Call out uncertainty briefly.",
+                    ),
+                    "compress": (
+                        "Telegram Quick Action: compress a follow-up from the previous assistant reply.",
+                        "Return a shorter, denser version of the prior answer with the same operational meaning.",
+                    ),
+                    "deepen": (
+                        "Telegram Quick Action: deepen a follow-up from the previous assistant reply.",
+                        "Go one level deeper on the most important risk, implementation seam, or decision boundary.",
+                    ),
+                }
+                prompt_head, prompt_tail = action_prompts.get(action, action_prompts["delegate"])
                 prompt = (
-                    "Telegram Quick Action: delegate a follow-up from the previous assistant reply.\n\n"
+                    f"{prompt_head}\n\n"
                     "Previous assistant reply:\n"
                     f"{str(payload.get('content') or '').strip()}\n\n"
-                    "Continue autonomously with the most useful next action. If there is no useful follow-up, say so briefly."
+                    f"{prompt_tail}"
                 )
                 event = MessageEvent(text=prompt, message_type=MessageType.TEXT, source=source, internal=True)
                 await self.handle_message(event)
@@ -2952,6 +2992,9 @@ class TelegramAdapter(BasePlatformAdapter):
         recommendation = str(card.get("recommendation") or "").strip()
         if recommendation:
             lines.extend(["", f"*Mina recommends:* {recommendation}"])
+        recommendation_reason = str(card.get("recommendation_reason") or "").strip()
+        if recommendation_reason:
+            lines.append(f"*Reason:* {recommendation_reason}")
         default = str(card.get("default") or "").strip()
         if default:
             lines.append(f"*Default if no reply:* {default}")
@@ -2980,8 +3023,48 @@ class TelegramAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="decision_id is required")
 
         try:
+            from hermes_cli.config import load_config
+
+            card_to_send = dict(card)
+            original_options = [dict(opt) for opt in (card.get("options") or []) if isinstance(opt, dict)]
+            card_to_send["options"] = original_options
+
+            taste_mode = load_taste_runtime_mode(load_config())
+            rerank_result = None
+            if original_options and taste_mode != "off":
+                rerank_result = rerank_options_for_choice_surface(
+                    options=original_options,
+                    recommendation=str(card.get("recommendation") or "").strip(),
+                    taste_signal=str(card.get("taste_signal") or "").strip(),
+                    task_text=str(card.get("why_now") or card.get("title") or "").strip(),
+                    surface="decision_card",
+                    mode=taste_mode,
+                )
+                if taste_mode in {"limited_auto", "broad_auto"}:
+                    card_to_send["options"] = [dict(opt) for opt in rerank_result.get("options_after") or []]
+                    if rerank_result.get("recommendation"):
+                        card_to_send["recommendation"] = rerank_result.get("recommendation")
+                    if rerank_result.get("recommendation_reason") and not card_to_send.get("recommendation_reason"):
+                        card_to_send["recommendation_reason"] = rerank_result.get("recommendation_reason")
+
+                write_taste_shadow_log(
+                    {
+                        "surface": "decision_card",
+                        "decision_id": decision_id,
+                        "lane": "choice_surface",
+                        "options_before": [str(opt.get("key") or "").strip() for opt in rerank_result.get("options_before") or []],
+                        "options_after": [str(opt.get("key") or "").strip() for opt in rerank_result.get("options_after") or []],
+                        "recommendation": str(rerank_result.get("recommendation") or "").strip(),
+                        "recommendation_reason": str(rerank_result.get("recommendation_reason") or "").strip(),
+                        "wildcard_present": bool(rerank_result.get("wildcard_present")),
+                        "confidence": str(rerank_result.get("confidence") or "").strip(),
+                        "mode": taste_mode,
+                        "applied": bool(rerank_result.get("applied")),
+                    }
+                )
+
             buttons = []
-            for opt in (card.get("options") or [])[:8]:
+            for opt in (card_to_send.get("options") or [])[:8]:
                 if not isinstance(opt, dict):
                     continue
                 key = str(opt.get("key") or "").strip()
@@ -3000,7 +3083,7 @@ class TelegramAdapter(BasePlatformAdapter):
             thread_id = self._metadata_thread_id(metadata)
             kwargs: Dict[str, Any] = {
                 "chat_id": int(chat_id),
-                "text": self._format_decision_card_text(card),
+                "text": self._format_decision_card_text(card_to_send),
                 "parse_mode": ParseMode.MARKDOWN,
                 "reply_markup": keyboard,
                 **self._link_preview_kwargs(),
@@ -3012,8 +3095,8 @@ class TelegramAdapter(BasePlatformAdapter):
             async with self._telegram_api_lock:
                 await self._wait_for_telegram_flood_gate()
                 msg = await self._bot.send_message(**kwargs)
-            self._decision_card_state[decision_id] = dict(card)
-            self._save_active_decision_card(decision_id, card)
+            self._decision_card_state[decision_id] = dict(card_to_send)
+            self._save_active_decision_card(decision_id, card_to_send)
             return SendResult(success=True, message_id=str(msg.message_id))
         except Exception as e:
             wait = self._telegram_retry_after_seconds(e)
@@ -3032,7 +3115,7 @@ class TelegramAdapter(BasePlatformAdapter):
         chat_id: str,
         thread_id: str,
         free_text_reason: Optional[str] = None,
-    ) -> None:
+    ) -> Dict[str, Any]:
         """Append a DecisionCard outcome to the local JSONL decision ledger."""
         from hermes_constants import get_hermes_home
         from datetime import datetime, timezone
@@ -3044,6 +3127,7 @@ class TelegramAdapter(BasePlatformAdapter):
                 selected_label = str(opt.get("label") or "")
                 break
 
+        recorded_at = datetime.now(timezone.utc).isoformat()
         record = {
             "decision_id": str(card.get("decision_id") or ""),
             "choice": str(choice),
@@ -3055,7 +3139,7 @@ class TelegramAdapter(BasePlatformAdapter):
             "title": str(card.get("title") or ""),
             "recommendation": str(card.get("recommendation") or ""),
             "taste_signal": str(card.get("taste_signal") or ""),
-            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "recorded_at": recorded_at,
         }
         if free_text_reason is not None:
             record["free_text_reason"] = str(free_text_reason)
@@ -3063,6 +3147,38 @@ class TelegramAdapter(BasePlatformAdapter):
         out_dir.mkdir(parents=True, exist_ok=True)
         with (out_dir / "decisions.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        try:
+            from hermes_cli.config import load_config
+
+            taste_mode = load_taste_runtime_mode(load_config())
+            if taste_mode != "off":
+                recommendation = str(card.get("recommendation") or "").strip()
+                write_taste_shadow_log(
+                    {
+                        "surface": "decision_card",
+                        "event": "callback",
+                        "decision_id": str(card.get("decision_id") or ""),
+                        "lane": "choice_surface",
+                        "user_choice": str(choice),
+                        "selected_label": selected_label,
+                        "recommendation": recommendation,
+                        "recommendation_reason": str(card.get("recommendation_reason") or "").strip(),
+                        "override_against_recommendation": bool(recommendation and str(choice) != recommendation),
+                        "free_text_reason": str(free_text_reason) if free_text_reason is not None else "",
+                        "user_id": str(user_id),
+                        "user_name": str(user_name),
+                        "chat_id": str(chat_id),
+                        "thread_id": str(thread_id),
+                        "mode": taste_mode,
+                        "applied": False,
+                        "recorded_at": recorded_at,
+                    }
+                )
+        except Exception:
+            logger.debug("[%s] Failed to write DecisionCard callback taste shadow log", self.name, exc_info=True)
+
+        return record
 
     def ask_decision_card_sync(
         self,

@@ -631,6 +631,17 @@ class TestExplicitProviderRouting:
             for record in caplog.records
         )
 
+    def test_explicit_openrouter_pool_exhausted_falls_back_to_env_key(self, monkeypatch):
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-fallback-test")
+        with patch("agent.auxiliary_client._select_pool_entry", return_value=(True, None)), \
+             patch("agent.auxiliary_client.OpenAI") as mock_openai:
+            client, model = resolve_provider_client("openrouter")
+
+        assert client is mock_openai.return_value
+        assert model is not None
+        assert mock_openai.call_args.kwargs["api_key"] == "sk-or-fallback-test"
+        assert mock_openai.call_args.kwargs["base_url"] == "https://openrouter.ai/api/v1"
+
 class TestGetTextAuxiliaryClient:
     """Test the full resolution chain for get_text_auxiliary_client."""
 

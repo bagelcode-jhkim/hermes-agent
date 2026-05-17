@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from hermes_constants import get_default_hermes_root
 from hermes_cli import kanban_db as kb
+from hermes_cli.task_telemetry import find_receipt_for_kanban_task, load_heartbeat
 from prototype.classify_runtime_state import ClassificationResult, Policy, classify_watchdog
 
 AUTO_QUARANTINE_REASON_BY_STATE = {
@@ -153,6 +154,11 @@ def collect_watchdog_evidence(conn, task_id: str) -> dict[str, Any]:
     owner_snapshot = _probe_owner(current_run if task.current_run_id else None)
     probe_snapshot = _probe_snapshot(current_run if task.current_run_id else None, owner_snapshot)
     quarantine_overlay = kb.get_task_quarantine(conn, task_id)
+    receipt, receipt_path = find_receipt_for_kanban_task(task_id)
+    heartbeat, heartbeat_path = load_heartbeat(
+        task_id,
+        str(current_run.id) if current_run is not None else None,
+    )
 
     active_run = None
     if task.current_run_id and current_run is not None:
@@ -179,7 +185,22 @@ def collect_watchdog_evidence(conn, task_id: str) -> dict[str, Any]:
         }
 
     latest_live_receipt = None
-    if heartbeat_event is not None:
+    if receipt is not None:
+        emitted_at = (
+            heartbeat.get("last_heartbeat_at") if isinstance(heartbeat, dict) else None
+        ) or receipt.get("last_heartbeat_at") or receipt.get("timestamp")
+        latest_live_receipt = {
+            "kind": str(receipt.get("event_type") or receipt.get("receipt_type") or "receipt"),
+            "runtime_state": str(receipt.get("state") or receipt.get("status") or "unknown"),
+            "emitted_at": emitted_at,
+            "run_id": str(receipt.get("run_id") or task.current_run_id or "") or None,
+            "task_id": str(receipt.get("task_id") or task.id),
+            "status": receipt.get("status"),
+            "next_action": receipt.get("next_action"),
+            "receipt_path": str(receipt_path) if receipt_path else None,
+            "heartbeat_path": str(heartbeat_path) if heartbeat_path else None,
+        }
+    elif heartbeat_event is not None:
         latest_live_receipt = {
             "kind": "heartbeat",
             "runtime_state": "live",

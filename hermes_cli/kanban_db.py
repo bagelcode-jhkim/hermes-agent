@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -83,7 +84,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+import yaml
+
 from toolsets import get_toolset_names
+
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -4001,35 +4007,45 @@ def _emit_kanban_task_receipt(
     except Exception:
         return
 
-    task = get_task(conn, task_id)
-    if task is None:
-        return
-    target_run_id = int(run_id) if run_id is not None else task.current_run_id
-    if target_run_id is None:
-        latest = latest_run(conn, task_id)
-        target_run_id = latest.id if latest is not None else None
-    if target_run_id is None:
-        return
-    run = get_run(conn, int(target_run_id)) or latest_run(conn, task_id)
-    log_path = worker_log_path(task_id)
-    pid = task.worker_pid
-    claim_lock = task.claim_lock
-    if run is not None:
-        pid = run.worker_pid or pid
-        claim_lock = run.claim_lock or claim_lock
-    emit_worker_task_receipt(
-        task_id=task_id,
-        kanban_task_id=task_id,
-        run_id=str(target_run_id),
-        status=status,
-        event_type=event_type,
-        state=state,
-        claim_lock=claim_lock,
-        pid=pid,
-        log_path=str(log_path),
-        message=message,
-        next_action=next_action,
-    )
+    try:
+        task = get_task(conn, task_id)
+        if task is None:
+            return
+        target_run_id = int(run_id) if run_id is not None else task.current_run_id
+        if target_run_id is None:
+            latest = latest_run(conn, task_id)
+            target_run_id = latest.id if latest is not None else None
+        if target_run_id is None:
+            return
+        run = get_run(conn, int(target_run_id)) or latest_run(conn, task_id)
+        log_path = worker_log_path(task_id)
+        pid = task.worker_pid
+        claim_lock = task.claim_lock
+        if run is not None:
+            pid = run.worker_pid or pid
+            claim_lock = run.claim_lock or claim_lock
+        emit_worker_task_receipt(
+            task_id=task_id,
+            kanban_task_id=task_id,
+            run_id=str(target_run_id),
+            status=status,
+            event_type=event_type,
+            state=state,
+            claim_lock=claim_lock,
+            pid=pid,
+            log_path=str(log_path),
+            message=message,
+            next_action=next_action,
+        )
+    except Exception as exc:
+        logger.warning(
+            "best-effort kanban telemetry emit failed for task %s run %s (%s/%s): %s",
+            task_id,
+            run_id,
+            status,
+            event_type,
+            exc,
+        )
 
 
 def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
@@ -4407,6 +4423,129 @@ def _resolve_hermes_argv() -> list[str]:
     return [sys.executable, "-m", "hermes_cli.main"]
 
 
+def _load_kanban_worker_model_routing(profile_arg: str, assignee: str) -> Optional[dict[str, Any]]:
+    """Load per-profile kanban worker routing metadata for ``assignee``.
+
+    This is intentionally best-effort: malformed/missing config should never
+    block dispatch. Returns a compact dict with ``version``, ``receipt_mode``,
+    and the assignee-specific routing entry when present.
+    """
+    from hermes_cli.profiles import resolve_profile_env
+
+    try:
+        config_path = Path(resolve_profile_env(profile_arg)) / "config.yaml"
+    except Exception:
+        return None
+    if not config_path.exists():
+        return None
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    section = raw.get("kanban_worker_model_routing")
+    if not isinstance(section, dict):
+        return None
+    assignees = section.get("assignees")
+    if not isinstance(assignees, dict):
+        return None
+    entry = assignees.get(assignee)
+    if not isinstance(entry, dict):
+        return None
+    out: dict[str, Any] = {
+        "version": section.get("version"),
+        "receipt_mode": section.get("receipt_mode"),
+        "assignee": assignee,
+        "profile": profile_arg,
+        "entry": entry,
+    }
+    return out
+
+
+def _compact_spawn_model_hint(routing: dict[str, Any]) -> str:
+    entry = routing.get("entry") or {}
+    if not isinstance(entry, dict):
+        entry = {}
+    bits: list[str] = []
+    version = routing.get("version")
+    if version:
+        bits.append(f"version={version}")
+    task_class = entry.get("task_class")
+    if task_class:
+        bits.append(f"task_class={task_class}")
+    tier = entry.get("tier")
+    if tier:
+        bits.append(f"tier={tier}")
+    coding_lane = entry.get("coding_lane")
+    if isinstance(coding_lane, dict):
+        if coding_lane.get("default"):
+            bits.append(f"coding_default={coding_lane.get('default')}")
+        if coding_lane.get("fallback"):
+            bits.append(f"coding_fallback={coding_lane.get('fallback')}")
+    review_lane = entry.get("review_lane")
+    if isinstance(review_lane, dict):
+        if review_lane.get("default"):
+            bits.append(f"review_default={review_lane.get('default')}")
+        fallback_order = review_lane.get("fallback_order")
+        if isinstance(fallback_order, list) and fallback_order:
+            bits.append(
+                "review_fallback=" + " -> ".join(str(x) for x in fallback_order if x)
+            )
+    preferred_external_lane = entry.get("preferred_external_lane")
+    if preferred_external_lane:
+        bits.append(f"preferred_external_lane={preferred_external_lane}")
+    hermes_runtime = entry.get("hermes_runtime_hint") or entry.get("hermes_runtime")
+    if isinstance(hermes_runtime, dict):
+        provider = hermes_runtime.get("provider")
+        model = hermes_runtime.get("model")
+        reasoning = hermes_runtime.get("reasoning_effort")
+        runtime_hint = "/".join(str(x) for x in [provider, model] if x)
+        if reasoning and runtime_hint:
+            runtime_hint = f"{runtime_hint} reasoning={reasoning}"
+        elif reasoning:
+            runtime_hint = f"reasoning={reasoning}"
+        if runtime_hint:
+            bits.append(f"hermes_runtime_hint={runtime_hint}")
+    quota_monitor_lane = entry.get("quota_monitor_lane")
+    if isinstance(quota_monitor_lane, dict):
+        provider = quota_monitor_lane.get("provider")
+        model = quota_monitor_lane.get("model")
+        quota_hint = "/".join(str(x) for x in [provider, model] if x)
+        if quota_hint:
+            bits.append(f"quota_monitor={quota_hint}")
+    notes = entry.get("notes")
+    if notes:
+        bits.append(f"notes={notes}")
+    return " | ".join(bits)
+
+
+def _maybe_add_spawn_receipt_comment(
+    task: Task,
+    *,
+    board: Optional[str],
+    routing: Optional[dict[str, Any]],
+) -> None:
+    if not routing:
+        return
+    if routing.get("receipt_mode") != "dispatcher-comment-on-spawn":
+        return
+    hint = _compact_spawn_model_hint(routing)
+    if not hint:
+        return
+    lines = [
+        "dispatcher spawn receipt",
+        f"- run_id: {task.current_run_id if task.current_run_id is not None else 'unknown'}",
+        f"- assignee: {task.assignee or 'unknown'}",
+        f"- model_hint: {hint}",
+    ]
+    try:
+        with contextlib.closing(connect(board=board)) as conn:
+            add_comment(conn, task.id, "dispatcher", "\n".join(lines))
+    except Exception:
+        logger.debug("failed to write kanban spawn receipt comment", exc_info=True)
+
+
 def _default_spawn(
     task: Task,
     workspace: str,
@@ -4435,6 +4574,7 @@ def _default_spawn(
 
     prompt = f"work kanban task {task.id}"
     env = dict(os.environ)
+    routing = _load_kanban_worker_model_routing(profile_arg, task.assignee)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root
@@ -4480,6 +4620,9 @@ def _default_spawn(
     # what the tool reads — set it explicitly here so comments are
     # attributed correctly regardless of how the child loads config.
     env["HERMES_PROFILE"] = profile_arg
+    model_hint = _compact_spawn_model_hint(routing) if routing else ""
+    if model_hint:
+        env["HERMES_KANBAN_MODEL_HINT"] = model_hint
 
     cmd = [
         *_resolve_hermes_argv(),
@@ -4542,6 +4685,7 @@ def _default_spawn(
     # handle is kept alive by the child's inheritance.  The parent's
     # reference goes out of scope and is GC'd, but the OS-level FD stays
     # open in the child until the child exits.
+    _maybe_add_spawn_receipt_comment(task, board=board, routing=routing)
     return proc.pid
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import time
 from pathlib import Path
@@ -376,6 +377,168 @@ def test_block_then_unblock(kanban_home):
         assert kb.get_task(conn, t).status == "blocked"
         assert kb.unblock_task(conn, t)
         assert kb.get_task(conn, t).status == "ready"
+
+
+def test_claim_task_telemetry_emit_failure_does_not_roll_back_transition(kanban_home, monkeypatch):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="claim survives telemetry failure", assignee="a")
+
+        def _boom(**_kwargs):
+            raise OSError("boom")
+
+        monkeypatch.setattr("hermes_cli.task_telemetry.emit_worker_task_receipt", _boom)
+
+        claimed = kb.claim_task(conn, task_id, claimer="host:worker")
+
+        assert claimed is not None
+        task = kb.get_task(conn, task_id)
+        run = kb.latest_run(conn, task_id)
+
+    assert task is not None
+    assert task.status == "running"
+    assert task.current_run_id is not None
+    assert run is not None
+    assert run.status == "running"
+    assert run.outcome is None
+
+
+def test_set_worker_pid_telemetry_emit_failure_does_not_roll_back_transition(kanban_home, monkeypatch):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="spawn survives telemetry failure", assignee="a")
+        claimed = kb.claim_task(conn, task_id, claimer="host:worker")
+        assert claimed is not None
+
+        def _boom(**_kwargs):
+            raise OSError("boom")
+
+        monkeypatch.setattr("hermes_cli.task_telemetry.emit_worker_task_receipt", _boom)
+
+        kb._set_worker_pid(conn, task_id, 4242)
+
+        task = kb.get_task(conn, task_id)
+        run = kb.latest_run(conn, task_id)
+        event = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+
+    assert task is not None
+    assert task.worker_pid == 4242
+    assert run is not None
+    assert run.worker_pid == 4242
+    assert event is not None
+    assert event["kind"] == "spawned"
+
+
+def test_heartbeat_worker_telemetry_emit_failure_does_not_roll_back_transition(kanban_home, monkeypatch):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="heartbeat survives telemetry failure", assignee="a")
+        claimed = kb.claim_task(conn, task_id, claimer="host:worker")
+        assert claimed is not None
+        run = kb.latest_run(conn, task_id)
+        assert run is not None
+
+        def _boom(**_kwargs):
+            raise OSError("boom")
+
+        monkeypatch.setattr("hermes_cli.task_telemetry.emit_worker_task_receipt", _boom)
+
+        ok = kb.heartbeat_worker(conn, task_id, note="still alive", expected_run_id=run.id)
+        task = kb.get_task(conn, task_id)
+        refreshed_run = kb.get_run(conn, run.id)
+        event = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+
+    assert ok is True
+    assert task is not None
+    assert task.last_heartbeat_at is not None
+    assert refreshed_run is not None
+    assert refreshed_run.last_heartbeat_at is not None
+    assert event is not None
+    assert event["kind"] == "heartbeat"
+
+
+def test_complete_task_telemetry_emit_failure_does_not_fail_completion(kanban_home, monkeypatch):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="complete survives telemetry failure", assignee="a")
+        claimed = kb.claim_task(conn, task_id, claimer="host:worker")
+        assert claimed is not None
+
+        def _boom(**_kwargs):
+            raise OSError("boom")
+
+        monkeypatch.setattr("hermes_cli.task_telemetry.emit_worker_task_receipt", _boom)
+
+        ok = kb.complete_task(conn, task_id, summary="done")
+        task = kb.get_task(conn, task_id)
+        run = kb.latest_run(conn, task_id)
+
+    assert ok is True
+    assert task is not None
+    assert task.status == "done"
+    assert run is not None
+    assert run.outcome == "completed"
+
+
+def test_block_task_telemetry_emit_failure_does_not_fail_block_transition(kanban_home, monkeypatch):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="block survives telemetry failure", assignee="a")
+        claimed = kb.claim_task(conn, task_id, claimer="host:worker")
+        assert claimed is not None
+
+        def _boom(**_kwargs):
+            raise OSError("boom")
+
+        monkeypatch.setattr("hermes_cli.task_telemetry.emit_worker_task_receipt", _boom)
+
+        ok = kb.block_task(conn, task_id, reason="need review")
+        task = kb.get_task(conn, task_id)
+        run = kb.latest_run(conn, task_id)
+
+    assert ok is True
+    assert task is not None
+    assert task.status == "blocked"
+    assert run is not None
+    assert run.outcome == "blocked"
+
+
+def test_kanban_worker_lane_emits_receipt_history_current_heartbeat_and_index(kanban_home, monkeypatch):
+    telemetry_root = kanban_home / "state" / "mina-task-telemetry"
+    monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(telemetry_root))
+
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="telemetry wiring", assignee="a")
+        claimed = kb.claim_task(conn, task_id, claimer="host:worker")
+        assert claimed is not None
+        run = kb.latest_run(conn, task_id)
+        assert run is not None
+
+        kb._set_worker_pid(conn, task_id, 43210)
+        assert kb.heartbeat_worker(conn, task_id, note="phase:smoke", expected_run_id=run.id)
+        assert kb.complete_task(conn, task_id, summary="done")
+
+    current_path = telemetry_root / "receipts" / "current" / f"{task_id}.json"
+    history_path = telemetry_root / "receipts" / "history" / time.strftime("%Y") / time.strftime("%m") / task_id / f"{run.id}.json"
+    heartbeat_path = telemetry_root / "heartbeats" / f"{task_id}.json"
+    index_path = telemetry_root / "indexes" / "kanban" / f"{task_id}.json"
+
+    assert current_path.exists()
+    assert history_path.exists()
+    assert heartbeat_path.exists()
+    assert index_path.exists()
+
+    current = json.loads(current_path.read_text(encoding="utf-8"))
+    history = json.loads(history_path.read_text(encoding="utf-8"))
+    heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+
+    assert history["event_type"] == "claim"
+    assert current["event_type"] == "complete"
+    assert current["status"] == "done"
+    assert heartbeat["status"] == "done"
+    assert index["current_receipt_path"] == str(current_path)
 
 
 # ---------------------------------------------------------------------------

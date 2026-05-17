@@ -88,6 +88,95 @@ def test_classify_task_runtime_live_from_heartbeat(conn, monkeypatch):
     assert result.suggested_action_class == "continue"
 
 
+def test_classify_task_runtime_prefers_receipt_evidence_without_heartbeat_event(conn, monkeypatch, tmp_path):
+    from hermes_cli.runtime_watchdog import classify_task_runtime
+    from hermes_cli.task_telemetry import emit_worker_task_receipt
+
+    state_dir = tmp_path / "state" / "mina-task-telemetry"
+    monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(state_dir))
+
+    task_id, run = _create_running_task(conn, title="receipt evidence")
+    conn.execute("UPDATE task_runs SET worker_pid = ? WHERE id = ?", (4242, run.id))
+    conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (4242, task_id))
+    conn.commit()
+    emit_worker_task_receipt(
+        task_id=task_id,
+        kanban_task_id=task_id,
+        run_id=str(run.id),
+        status="running",
+        event_type="heartbeat",
+        state="running",
+        next_action="index refreshed",
+    )
+
+    monkeypatch.setattr(
+        "hermes_cli.runtime_watchdog._probe_owner",
+        lambda current_run: {"valid": True, "detail": "pid matches"},
+    )
+
+    result = classify_task_runtime(
+        conn,
+        task_id,
+        now=datetime.now(timezone.utc),
+    )
+
+    assert result.base_state == "live"
+    assert result.reason_code == "fresh_live_receipt"
+    assert result.suggested_action_class == "continue"
+
+
+def test_classify_task_runtime_first_run_probe_blind_from_start_receipt(conn, monkeypatch, tmp_path):
+    from hermes_cli.runtime_watchdog import classify_task_runtime
+
+    state_dir = tmp_path / "state" / "mina-task-telemetry"
+    monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(state_dir))
+
+    task_id, run = _create_running_task(conn, title="first run blind")
+    kb._set_worker_pid(conn, task_id, 5252)
+
+    monkeypatch.setattr(
+        "hermes_cli.runtime_watchdog._probe_owner",
+        lambda current_run: {"valid": None, "detail": "permission denied"},
+    )
+
+    result = classify_task_runtime(
+        conn,
+        task_id,
+        now=datetime.now(timezone.utc),
+    )
+
+    assert result.run_id == str(run.id)
+    assert result.base_state == "probe_blind"
+    assert result.reason_code == "probe_inconclusive_live_evidence_insufficient"
+    assert result.suggested_action_class == "reprobe"
+
+
+def test_classify_task_runtime_first_run_zombie_active_from_start_receipt(conn, monkeypatch, tmp_path):
+    from hermes_cli.runtime_watchdog import classify_task_runtime
+
+    state_dir = tmp_path / "state" / "mina-task-telemetry"
+    monkeypatch.setenv("HERMES_TASK_TELEMETRY_STATE_DIR", str(state_dir))
+
+    task_id, run = _create_running_task(conn, title="first run zombie")
+    kb._set_worker_pid(conn, task_id, 9999)
+
+    monkeypatch.setattr(
+        "hermes_cli.runtime_watchdog._probe_owner",
+        lambda current_run: {"valid": False, "detail": "pid missing"},
+    )
+
+    result = classify_task_runtime(
+        conn,
+        task_id,
+        now=datetime.now(timezone.utc),
+    )
+
+    assert result.run_id == str(run.id)
+    assert result.base_state == "zombie_active"
+    assert result.reason_code == "active_claim_without_live_runtime_evidence"
+    assert result.suggested_action_class == "clear_active"
+
+
 def test_classify_task_runtime_zombie_when_probe_fails(conn, monkeypatch):
     from hermes_cli.runtime_watchdog import classify_task_runtime
 

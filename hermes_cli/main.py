@@ -9702,6 +9702,17 @@ def cmd_quick_actions(args):
     sys.exit(cli_main(argv))
 
 
+def cmd_taste_shadow(args):
+    """Inspect taste runtime shadow-log behavior."""
+    from hermes_cli.taste_shadow import cli_main
+
+    argv = []
+    if getattr(args, "taste_shadow_action", None):
+        argv.append(args.taste_shadow_action)
+    argv.extend(getattr(args, "taste_shadow_args", []) or [])
+    sys.exit(cli_main(argv))
+
+
 def cmd_logs(args):
     """View and filter Hermes log files."""
     from hermes_cli.logs import tail_log, list_logs
@@ -9757,7 +9768,7 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         "kanban", "login", "logout", "logs", "lsp", "mcp", "memory",
         "model", "pairing", "plugins", "postinstall", "profile", "proxy",
         "send", "sessions", "setup",
-        "skills", "slack", "status", "tools", "uninstall", "update",
+        "skills", "slack", "status", "taste-shadow", "tools", "uninstall", "update",
         "version", "webhook", "whatsapp", "chat",
         # Help-ish invocations — plugin commands not being listed in
         # top-level --help is an acceptable trade-off for skipping an
@@ -10349,6 +10360,16 @@ def main():
     qa_parser.add_argument("qa_action", nargs="?", help="list/show/promote/discard/prune-active")
     qa_parser.add_argument("qa_args", nargs=argparse.REMAINDER)
     qa_parser.set_defaults(func=cmd_quick_actions)
+
+    taste_shadow_parser = subparsers.add_parser(
+        "taste-shadow",
+        aliases=["taste_shadow"],
+        help="Inspect taste runtime shadow logs",
+        description="Summarize taste runtime shadow-log behavior and recent decision traces",
+    )
+    taste_shadow_parser.add_argument("taste_shadow_action", nargs="?", help="summary")
+    taste_shadow_parser.add_argument("taste_shadow_args", nargs=argparse.REMAINDER)
+    taste_shadow_parser.set_defaults(func=cmd_taste_shadow)
 
     auth_parser = subparsers.add_parser(
         "auth",

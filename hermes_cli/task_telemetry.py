@@ -155,6 +155,12 @@ def emit_worker_task_receipt(
     paths = _receipt_paths_for_task(task_identifier, run_identifier, timestamp=emitted_at, state_dir=state_dir)
     heartbeat_path_value = heartbeat_path or str(paths["heartbeat"])
 
+    existing_heartbeat = load_json_file(paths["heartbeat"], allowed_root=heartbeats_dir(state_dir=state_dir))
+    heartbeat_timestamp = emitted_at_iso if event_type == "heartbeat" else None
+    if heartbeat_timestamp is None and isinstance(existing_heartbeat, dict):
+        heartbeat_timestamp = str(existing_heartbeat.get("last_heartbeat_at") or "").strip() or None
+    write_heartbeat = event_type == "heartbeat" or status not in LIVE_RECEIPT_STATUSES
+
     receipt_payload: dict[str, Any] = {
         "schema_version": "v0",
         "receipt_type": "live",
@@ -174,14 +180,14 @@ def emit_worker_task_receipt(
         "approval_ref": None,
         "quarantine_reason": quarantine_reason,
         "status": status,
-        "last_heartbeat_at": emitted_at_iso,
+        "last_heartbeat_at": heartbeat_timestamp,
         "next_action": (str(next_action).strip() if next_action else None),
     }
     heartbeat_payload = {
         "task_id": task_identifier,
         "run_id": run_identifier,
         "status": status,
-        "last_heartbeat_at": emitted_at_iso,
+        "last_heartbeat_at": heartbeat_timestamp,
         "next_action": (str(next_action).strip() if next_action else None),
     }
     kanban_index_payload = {
@@ -194,7 +200,8 @@ def emit_worker_task_receipt(
 
     _write_json_file(paths["history"], receipt_payload, overwrite=False)
     _write_json_file(paths["current"], receipt_payload)
-    _write_json_file(paths["heartbeat"], heartbeat_payload)
+    if write_heartbeat:
+        _write_json_file(paths["heartbeat"], heartbeat_payload)
     _write_json_file(paths["kanban_index"], kanban_index_payload)
     if linear_identifier:
         _write_json_file(

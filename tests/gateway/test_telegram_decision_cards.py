@@ -94,6 +94,54 @@ class TestTelegramDecisionCardSend:
         assert kwargs["reply_markup"] is not None
         assert "dq-20260505-001" in adapter._decision_card_state
 
+    def test_format_decision_card_text_includes_recommendation_reason(self):
+        adapter = _make_adapter()
+        card = _decision_card()
+        card["recommendation_reason"] = "기본 추천은 유지하되 wildcard를 남긴다"
+
+        text = adapter._format_decision_card_text(card)
+
+        assert "*Reason:* 기본 추천은 유지하되 wildcard를 남긴다" in text
+
+    @pytest.mark.asyncio
+    async def test_shadow_mode_keeps_visible_option_order_and_writes_taste_log(self, tmp_path):
+        adapter = _make_adapter()
+        mock_msg = MagicMock()
+        mock_msg.message_id = 888
+        adapter._bot.send_message = AsyncMock(return_value=mock_msg)
+
+        card = _decision_card()
+        card["recommendation"] = "C"
+        card["options"].append({"key": "__other__", "label": "Other / 직접 입력"})
+
+        with patch("hermes_constants.get_hermes_home", return_value=tmp_path):
+            with patch("gateway.taste_runtime.get_hermes_home", return_value=tmp_path):
+                with patch.dict(os.environ, {"HERMES_TASTE_RUNTIME_MODE": "shadow"}):
+                    result = await adapter.send_decision_card(
+                        chat_id="12345",
+                        card=card,
+                        metadata={"thread_id": "3220"},
+                    )
+
+        assert result.success is True
+        kwargs = adapter._bot.send_message.call_args[1]
+        text = kwargs["text"]
+        assert text.index("- *A*: 모든 decision에 taste signal") < text.index("- *B*: 중요한 decision만")
+        assert text.index("- *B*: 중요한 decision만") < text.index("- *C*: approve/reject만")
+        assert text.index("- *C*: approve/reject만") < text.index("- *D*: defer")
+        assert text.index("- *__other__*: Other / 직접 입력") > text.index("- *D*: defer")
+
+        log_path = tmp_path / "logs" / "taste_shadow.jsonl"
+        rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 1
+        assert rows[0]["surface"] == "decision_card"
+        assert rows[0]["decision_id"] == "dq-20260505-001"
+        assert rows[0]["mode"] == "shadow"
+        assert rows[0]["applied"] is False
+        assert rows[0]["wildcard_present"] is True
+        assert rows[0]["options_before"] == ["A", "B", "C", "D", "__other__"]
+        assert rows[0]["options_after"][0] == "C"
+
 
 class TestTelegramDecisionCardCallback:
     @pytest.mark.asyncio
@@ -115,8 +163,9 @@ class TestTelegramDecisionCardCallback:
         update.callback_query = query
 
         with patch("hermes_constants.get_hermes_home", return_value=tmp_path):
-            with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": ""}):
-                await adapter._handle_callback_query(update, MagicMock())
+            with patch("gateway.taste_runtime.get_hermes_home", return_value=tmp_path):
+                with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "", "HERMES_TASTE_RUNTIME_MODE": "shadow"}):
+                    await adapter._handle_callback_query(update, MagicMock())
 
         query.answer.assert_called_once_with(text="✅ A recorded")
         query.edit_message_text.assert_called_once()
@@ -139,6 +188,21 @@ class TestTelegramDecisionCardCallback:
         assert record["recommendation"] == "A"
         assert record["taste_signal"] == "초반 UX 비용보다 judgment replication 학습을 우선하는가?"
         assert record["recorded_at"]
+
+        shadow_path = tmp_path / "logs" / "taste_shadow.jsonl"
+        shadow_rows = [json.loads(line) for line in shadow_path.read_text(encoding="utf-8").splitlines()]
+        assert len(shadow_rows) == 1
+        shadow = shadow_rows[0]
+        assert shadow["decision_id"] == "dq-20260505-001"
+        assert shadow["surface"] == "decision_card"
+        assert shadow["event"] == "callback"
+        assert shadow["user_choice"] == "A"
+        assert shadow["selected_label"] == "모든 decision에 taste signal"
+        assert shadow["override_against_recommendation"] is False
+        assert shadow["user_name"] == "Joohyun"
+        assert shadow["user_id"] == "111"
+        assert shadow["thread_id"] == "3220"
+        assert shadow["recorded_at"]
         assert "dq-20260505-001" not in adapter._decision_card_state
 
     @pytest.mark.asyncio
@@ -284,7 +348,9 @@ class TestTelegramDecisionCardCallback:
         update.message = msg
 
         with patch("hermes_constants.get_hermes_home", return_value=tmp_path):
-            handled = await adapter._maybe_handle_decision_card_free_text(update)
+            with patch("gateway.taste_runtime.get_hermes_home", return_value=tmp_path):
+                with patch.dict(os.environ, {"HERMES_TASTE_RUNTIME_MODE": "shadow"}):
+                    handled = await adapter._maybe_handle_decision_card_free_text(update)
 
         assert handled is True
         assert event.is_set()
@@ -300,6 +366,17 @@ class TestTelegramDecisionCardCallback:
         assert records[0]["choice"] == "__other__"
         assert records[0]["selected_label"] == "Other / 직접 입력"
         assert records[0]["free_text_reason"] == "내가 원하는 답은 별도 운영 큐야"
+
+        shadow_path = tmp_path / "logs" / "taste_shadow.jsonl"
+        shadow_rows = [json.loads(line) for line in shadow_path.read_text(encoding="utf-8").splitlines()]
+        assert len(shadow_rows) == 1
+        shadow = shadow_rows[0]
+        assert shadow["event"] == "callback"
+        assert shadow["decision_id"] == "dq-20260505-001"
+        assert shadow["user_choice"] == "__other__"
+        assert shadow["selected_label"] == "Other / 직접 입력"
+        assert shadow["free_text_reason"] == "내가 원하는 답은 별도 운영 큐야"
+        assert shadow["override_against_recommendation"] is True
 
     @pytest.mark.asyncio
     async def test_cancel_button_records_and_resolves_waiter(self, tmp_path):

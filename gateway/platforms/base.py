@@ -3234,6 +3234,9 @@ class BasePlatformAdapter(ABC):
                         ):
                             _send_metadata["quick_actions"] = {
                                 "content": text_content,
+                                "version": 2,
+                                "mode": "mixed_fixed_contextual",
+                                "surface_type": "quick_action_candidate",
                                 "source": {
                                     "platform": str(_platform_value),
                                     "chat_id": event.source.chat_id,
