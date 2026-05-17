@@ -2604,7 +2604,7 @@ class TelegramAdapter(BasePlatformAdapter):
             return f"📝 위키후보로 저장\n- Title: {title}\n- Target: {target_text}"
         todo = candidate.get("todo") if isinstance(candidate.get("todo"), dict) else {}
         priority = str(todo.get("priority") or "P2")
-        return f"📥 후속잡기 후보로 등록\n- Title: {title}\n- Target: {target_text}\n- Priority: {priority}"
+        return f"📥 할 일 후보로 저장\n- Title: {title}\n- Target: {target_text}\n- Priority: {priority}"
 
     @staticmethod
     def _quick_action_keyboard(token: str, contextual_action: Optional[str] = None):
@@ -2616,8 +2616,8 @@ class TelegramAdapter(BasePlatformAdapter):
             "deepen": "더깊게",
         }
         buttons = [[
-            InlineKeyboardButton("맡겨", callback_data=f"qa:{token}:delegate"),
-            InlineKeyboardButton("후속잡기", callback_data=f"qa:{token}:backlog"),
+            InlineKeyboardButton("이어서 해", callback_data=f"qa:{token}:delegate"),
+            InlineKeyboardButton("할 일로", callback_data=f"qa:{token}:backlog"),
         ]]
         label = contextual_labels.get(str(contextual_action or "").strip().lower())
         if label:
@@ -2853,8 +2853,8 @@ class TelegramAdapter(BasePlatformAdapter):
         confirmation_text = None
         capture_actions = {"backlog", "wiki_candidate"}
         label_map = {
-            "delegate": "🧑‍💻 맡겨 진행",
-            "backlog": "📥 후속잡기 등록",
+            "delegate": "🧑‍💻 이어서 진행",
+            "backlog": "📥 할 일로 저장",
             "wiki_candidate": "📝 위키후보 저장",
             "decompose": "🧩 쪼개기",
             "verify": "🔎 검증해",

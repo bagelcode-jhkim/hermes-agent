@@ -115,7 +115,7 @@ class TestTelegramQuickActionsSend:
         assert kwargs["message_thread_id"] == 3220
         assert kwargs["reply_markup"] is not None
         markup = kwargs["reply_markup"]
-        assert [button.text for button in markup.inline_keyboard[0]] == ["맡겨", "후속잡기"]
+        assert [button.text for button in markup.inline_keyboard[0]] == ["이어서 해", "할 일로"]
         assert [button.callback_data for button in markup.inline_keyboard[0]] == [
             "qa:abc123def4:delegate".replace("abc123def4", next(iter(adapter._quick_action_state.keys()))),
             "qa:abc123def4:backlog".replace("abc123def4", next(iter(adapter._quick_action_state.keys()))),
@@ -158,7 +158,7 @@ class TestTelegramQuickActionsSend:
         kwargs = adapter._bot.send_message.call_args.kwargs
         markup = kwargs["reply_markup"]
         assert len(markup.inline_keyboard) == 2
-        assert [button.text for button in markup.inline_keyboard[0]] == ["맡겨", "후속잡기"]
+        assert [button.text for button in markup.inline_keyboard[0]] == ["이어서 해", "할 일로"]
         assert [button.text for button in markup.inline_keyboard[1]] == ["검증해"]
         token, payload = next(iter(adapter._quick_action_state.items()))
         assert markup.inline_keyboard[1][0].callback_data == f"qa:{token}:verify"
@@ -370,13 +370,13 @@ class TestTelegramQuickActionsCallback:
             with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": ""}):
                 await restarted_adapter._handle_callback_query(update, MagicMock())
 
-        query.answer.assert_called_once_with(text="📥 후속잡기 등록")
+        query.answer.assert_called_once_with(text="📥 할 일로 저장")
         restarted_adapter._bot.send_message.assert_called_once()
         confirm_kwargs = restarted_adapter._bot.send_message.call_args.kwargs
         assert confirm_kwargs["chat_id"] == 12345
         assert confirm_kwargs["message_thread_id"] == 3220
         assert confirm_kwargs["reply_to_message_id"] == 888
-        assert "후속잡기" in confirm_kwargs["text"]
+        assert "할 일" in confirm_kwargs["text"]
         assert "cortex_todo" in confirm_kwargs["text"]
         active_path = tmp_path / "telegram_quick_actions" / "active_actions.json"
         active = json.loads(active_path.read_text())
