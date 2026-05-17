@@ -9090,6 +9090,10 @@ class GatewayRunner:
         source = event.source
         actor_name = str(getattr(source, "user_name", "") or getattr(source, "user_id", "") or "gateway")
         actor = f"gateway:{actor_name}"
+        # Snapshot Hermes home once per /qa invocation so all helper calls read
+        # and write the same ledger even if env/bootstrap state differs across
+        # gateway imports, test workers, or background threads.
+        qa_home = get_hermes_home()
 
         def _get_opt(name: str, default: str | None = None) -> str | None:
             if name not in args:
@@ -9128,7 +9132,7 @@ class GatewayRunner:
                         return "⚠️ --limit must be an integer", None
                     limit = max(1, min(limit, 25))
                     verbose = "-v" in args or "--verbose" in args
-                    rows = list_candidates(status=status, limit=limit)
+                    rows = list_candidates(status=status, limit=limit, home=qa_home)
                     output = format_candidate_digest(rows, status=status, limit=limit, verbose=verbose)
                     if len(output) > 3800:
                         output = output[:3800] + "\n… (truncated; use `/qa list --limit 25` or terminal `hermes qa list` for full output)"
@@ -9139,7 +9143,7 @@ class GatewayRunner:
                     pos = _positional()
                     if not pos:
                         return "Usage: `/qa show <id>`", None
-                    _, row, _ = _find_candidate(pos[0])
+                    _, row, _ = _find_candidate(pos[0], home=qa_home)
                     output = json.dumps(row, ensure_ascii=False, indent=2)
                     if len(output) > 3800:
                         output = output[:3800] + "\n… (truncated; use terminal `hermes qa show <id>` for full JSON)"
@@ -9153,7 +9157,7 @@ class GatewayRunner:
                     allowed = {"cortex", "wiki", "kanban", "cortex_memory", "cortex_todo", "brain_sync_wiki_candidate", "kanban_candidate"}
                     if target not in allowed:
                         return "⚠️ --to must be one of: " + ", ".join(sorted(allowed)), None
-                    row = promote_candidate(pos[0], target=target, actor=actor)
+                    row = promote_candidate(pos[0], target=target, home=qa_home, actor=actor)
                     return f"✅ Promoted `{_candidate_id(row)}` -> `{target}`\nQueued as `pending_execution`; no downstream mutation was performed.", None
 
                 if action == "execute":
@@ -9166,7 +9170,7 @@ class GatewayRunner:
                     allowed = {"cortex", "wiki", "kanban", "cortex_memory", "cortex_todo", "brain_sync_wiki_candidate", "kanban_candidate"}
                     if target and target not in allowed:
                         return "⚠️ --target must be one of: " + ", ".join(sorted(allowed)), None
-                    result = execute_promotions(limit=limit, target=target, dry_run="--dry-run" in args)
+                    result = execute_promotions(limit=limit, target=target, dry_run="--dry-run" in args, home=qa_home)
                     output = json.dumps(result, ensure_ascii=False, indent=2)
                     if len(output) > 3800:
                         output = output[:3800] + "\n… (truncated; use terminal `hermes qa execute` for full JSON)"
@@ -9177,7 +9181,7 @@ class GatewayRunner:
                     if not pos:
                         return "Usage: `/qa discard <id> [--reason text]`", None
                     reason = _get_opt("--reason", "") or ""
-                    row = discard_candidate(pos[0], reason=reason, actor=actor)
+                    row = discard_candidate(pos[0], reason=reason, home=qa_home, actor=actor)
                     suffix = f" reason={reason!r}" if reason else ""
                     return f"🗑️ Discarded `{_candidate_id(row)}`{suffix}", None
 
@@ -9187,7 +9191,7 @@ class GatewayRunner:
                     except ValueError:
                         return "⚠️ --older-than-days must be an integer", None
                     drop_undated = "--drop-undated" in args
-                    result = prune_active_actions(older_than_days=older, drop_undated=drop_undated)
+                    result = prune_active_actions(older_than_days=older, drop_undated=drop_undated, home=qa_home)
                     return "```json\n" + json.dumps(result, ensure_ascii=False) + "\n```", None
 
                 return usage, None
