@@ -68,7 +68,7 @@ def _patch_inline_keyboard(monkeypatch):
     monkeypatch.setattr(telegram_module, "InlineKeyboardMarkup", _FakeInlineKeyboardMarkup)
 
 
-def _quick_action_metadata(*, contextual_action=None):
+def _quick_action_metadata(*, contextual_action=None, source_override=None):
     payload = {
         "thread_id": "3220",
         "quick_actions": {
@@ -87,6 +87,8 @@ def _quick_action_metadata(*, contextual_action=None):
             },
         },
     }
+    if source_override is not None:
+        payload["quick_actions"]["source"] = source_override
     if contextual_action:
         payload["quick_actions"]["contextual_action"] = contextual_action
     return payload
@@ -138,6 +140,36 @@ class TestTelegramQuickActionsSend:
         active_path = tmp_path / "telegram_quick_actions" / "active_actions.json"
         active = json.loads(active_path.read_text())
         assert token in active
+
+    @pytest.mark.asyncio
+    async def test_send_sanitizes_non_json_source_values_before_persisting_quick_action(self, monkeypatch, tmp_path):
+        _patch_inline_keyboard(monkeypatch)
+        adapter = _make_adapter()
+        mock_msg = MagicMock()
+        mock_msg.message_id = 893
+        adapter._bot.send_message = AsyncMock(return_value=mock_msg)
+        rich_source = {
+            "user_name": "Joohyun",
+            "log_path": Path("/tmp/backlog-mining.json"),
+            "labels": {"backlog", "mining"},
+        }
+
+        with patch("hermes_constants.get_hermes_home", return_value=tmp_path):
+            result = await adapter.send(
+                chat_id="12345",
+                content="오빠, backlog mining 후보 응답이야.",
+                metadata=_quick_action_metadata(source_override=rich_source),
+            )
+
+        assert result.success is True
+        token, payload = next(iter(adapter._quick_action_state.items()))
+        assert payload["source"]["log_path"] == "/tmp/backlog-mining.json"
+        assert payload["source"]["labels"] == ["backlog", "mining"]
+
+        active_path = tmp_path / "telegram_quick_actions" / "active_actions.json"
+        active = json.loads(active_path.read_text())
+        assert active[token]["source"]["log_path"] == "/tmp/backlog-mining.json"
+        assert active[token]["source"]["labels"] == ["backlog", "mining"]
 
     @pytest.mark.asyncio
     async def test_send_adds_single_contextual_slot_when_hint_present(self, monkeypatch, tmp_path):

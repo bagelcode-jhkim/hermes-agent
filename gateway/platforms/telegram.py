@@ -2425,6 +2425,28 @@ class TelegramAdapter(BasePlatformAdapter):
         out_dir.mkdir(parents=True, exist_ok=True)
         return out_dir / "active_actions.json"
 
+    @staticmethod
+    def _json_safe_quick_action_value(value: Any) -> Any:
+        """Best-effort JSON-safe normalizer for persisted Quick Action payloads."""
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        if isinstance(value, dict):
+            return {str(key): TelegramAdapter._json_safe_quick_action_value(val) for key, val in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [TelegramAdapter._json_safe_quick_action_value(item) for item in value]
+        if isinstance(value, set):
+            return [TelegramAdapter._json_safe_quick_action_value(item) for item in sorted(value, key=lambda item: str(item))]
+        isoformat = getattr(value, "isoformat", None)
+        if callable(isoformat):
+            try:
+                return isoformat()
+            except Exception:
+                pass
+        enum_value = getattr(value, "value", None)
+        if isinstance(enum_value, (str, int, float, bool)):
+            return enum_value
+        return str(value)
+
     def _save_active_quick_action(self, token: str, payload: Dict[str, Any]) -> None:
         """Persist a Quick Action payload so callbacks survive restart."""
         from datetime import datetime, timezone
@@ -2434,7 +2456,7 @@ class TelegramAdapter(BasePlatformAdapter):
             data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         except Exception:
             data = {}
-        stored_payload = dict(payload)
+        stored_payload = self._json_safe_quick_action_value(dict(payload))
         stored_payload.setdefault("created_at", datetime.now(timezone.utc).isoformat())
         data[str(token)] = stored_payload
         tmp = path.with_suffix(".tmp")
@@ -2563,7 +2585,7 @@ class TelegramAdapter(BasePlatformAdapter):
 
         out_dir = get_hermes_home() / "telegram_quick_actions"
         out_dir.mkdir(parents=True, exist_ok=True)
-        record = {
+        record = self._json_safe_quick_action_value({
             "token": str(token),
             "action": str(action),
             "user_id": str(user_id),
@@ -2574,7 +2596,7 @@ class TelegramAdapter(BasePlatformAdapter):
             "content": str(payload.get("content") or ""),
             "source": payload.get("source") or {},
             "recorded_at": datetime.now(timezone.utc).isoformat(),
-        }
+        })
         with (out_dir / "actions.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
         if action == "backlog":
@@ -2674,7 +2696,7 @@ class TelegramAdapter(BasePlatformAdapter):
         metadata = metadata or {}
         quick_actions_meta = metadata.get("quick_actions") if isinstance(metadata.get("quick_actions"), dict) else {}
         source = quick_actions_meta.get("source") if isinstance(quick_actions_meta, dict) else {}
-        return {
+        return self._json_safe_quick_action_value({
             "token": str(token),
             "chat_id": str(chat_id),
             "thread_id": str(self._metadata_thread_id(metadata) or ""),
@@ -2685,7 +2707,7 @@ class TelegramAdapter(BasePlatformAdapter):
             "mode": str((quick_actions_meta or {}).get("mode") or "mixed_fixed_contextual"),
             "surface_type": str((quick_actions_meta or {}).get("surface_type") or "quick_action_candidate"),
             "contextual_action": str((quick_actions_meta or {}).get("contextual_action") or "").strip().lower() or None,
-        }
+        })
 
     @staticmethod
     def _should_attach_quick_actions(metadata: Optional[Dict[str, Any]], chunk_index: int, chunk_count: int) -> bool:

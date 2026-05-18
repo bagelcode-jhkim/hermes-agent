@@ -427,6 +427,23 @@ def test_runtime_truth_label_reports_monitoring_weak_without_fresh_state_file():
     ) == "monitoring_weak"
 
 
+def test_runtime_self_eval_verdict_maps_truth_labels_and_base_states():
+    from hermes_cli.runtime_watchdog import runtime_self_eval_verdict
+
+    assert runtime_self_eval_verdict(base_state="live", truth_label="telemetry_verified_active") == "pass"
+    assert runtime_self_eval_verdict(base_state="zombie_active", truth_label="zombie_active") == "fail"
+    assert runtime_self_eval_verdict(base_state="probe_blind", truth_label="probe_blind") == "inconclusive"
+    assert runtime_self_eval_verdict(base_state="stalled", truth_label="monitoring_weak") == "inconclusive"
+
+
+def test_runtime_self_eval_verdict_excludes_non_active_states_as_not_applicable():
+    from hermes_cli.runtime_watchdog import runtime_self_eval_verdict
+
+    assert runtime_self_eval_verdict(base_state="completed", truth_label="completed") == "not_applicable"
+    assert runtime_self_eval_verdict(base_state="cleared", truth_label="cleared") == "not_applicable"
+    assert runtime_self_eval_verdict(base_state="unknown", truth_label="unknown") == "not_applicable"
+
+
 def test_watchdog_writer_reader_cross_profile_shared_path(conn, monkeypatch, capsys, tmp_path):
     task_id, run = _create_running_task(conn, title="cross profile telemetry")
     ok = kb.heartbeat_worker(conn, task_id, expected_run_id=run.id)

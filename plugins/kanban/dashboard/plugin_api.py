@@ -36,6 +36,7 @@ the port.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import hmac
 import json
 import logging
@@ -560,6 +561,51 @@ def get_board(
             diagnostics_per_task,
             task_ids=[t.id for t in tasks],
         )
+        runtime_telemetry: dict[str, Any] = {
+            "state_dir": None,
+            "state_freshness_seconds": None,
+            "active_watchdog": [],
+            "active_watchdog_counts": {},
+            "active_truth_counts": {},
+            "active_self_eval_verdict_counts": {},
+        }
+        try:
+            from hermes_cli import active_autonomy
+
+            snapshot = active_autonomy.collect_board_snapshot(conn)
+            if isinstance(snapshot, dict):
+                telemetry_payload = snapshot.get("runtime_telemetry")
+                if isinstance(telemetry_payload, dict):
+                    visible_task_ids = {t.id for t in tasks}
+                    active_watchdog = [
+                        row for row in (telemetry_payload.get("active_watchdog") or [])
+                        if isinstance(row, dict) and row.get("task_id") in visible_task_ids
+                    ]
+                    active_watchdog_counts = Counter(
+                        str(row.get("base_state"))
+                        for row in active_watchdog
+                        if row.get("base_state")
+                    )
+                    active_truth_counts = Counter(
+                        str(row.get("telemetry_truth"))
+                        for row in active_watchdog
+                        if row.get("telemetry_truth")
+                    )
+                    active_self_eval_verdict_counts = Counter(
+                        str(row.get("self_eval_verdict"))
+                        for row in active_watchdog
+                        if row.get("self_eval_verdict")
+                    )
+                    runtime_telemetry = {
+                        "state_dir": telemetry_payload.get("state_dir"),
+                        "state_freshness_seconds": telemetry_payload.get("state_freshness_seconds"),
+                        "active_watchdog": active_watchdog,
+                        "active_watchdog_counts": dict(active_watchdog_counts),
+                        "active_truth_counts": dict(active_truth_counts),
+                        "active_self_eval_verdict_counts": dict(active_self_eval_verdict_counts),
+                    }
+        except Exception:
+            log.debug("failed to collect board runtime telemetry for dashboard", exc_info=True)
 
         # List of known tenants for the UI filter dropdown.
         tenants = [
@@ -585,6 +631,7 @@ def get_board(
             "assignees": assignees,
             "latest_event_id": int(latest_event_id),
             "runtime_guardrails": runtime_guardrails,
+            "runtime_telemetry": runtime_telemetry,
             "now": int(time.time()),
         }
     finally:

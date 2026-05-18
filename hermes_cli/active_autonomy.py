@@ -153,6 +153,7 @@ def collect_board_snapshot(
     telemetry_active_rows: list[dict[str, Any]] = []
     telemetry_state_counts: Counter[str] = Counter()
     telemetry_truth_counts: Counter[str] = Counter()
+    telemetry_self_eval_verdict_counts: Counter[str] = Counter()
     telemetry_state_dir = runtime_watchdog.task_telemetry_state_dir()
     telemetry_state_freshness_seconds = runtime_watchdog.Policy().live_receipt_freshness_seconds
 
@@ -203,13 +204,19 @@ def collect_board_snapshot(
                     telemetry_state_age_seconds=state_age_seconds,
                     state_freshness_seconds=telemetry_state_freshness_seconds,
                 )
+                self_eval_verdict = runtime_watchdog.runtime_self_eval_verdict(
+                    base_state=base_state,
+                    truth_label=truth_label,
+                )
                 telemetry_truth_counts[truth_label] += 1
+                telemetry_self_eval_verdict_counts[self_eval_verdict] += 1
                 telemetry_active_rows.append(
                     {
                         "task_id": task.id,
                         "base_state": base_state,
                         "reason_code": reason_code,
                         "telemetry_truth": truth_label,
+                        "self_eval_verdict": self_eval_verdict,
                         "telemetry_state_path": str(state_path),
                         "telemetry_state_exists": state_exists,
                         "telemetry_state_age_seconds": state_age_seconds,
@@ -299,5 +306,6 @@ def collect_board_snapshot(
             "active_watchdog": telemetry_active_rows,
             "active_watchdog_counts": dict(telemetry_state_counts),
             "active_truth_counts": dict(telemetry_truth_counts),
+            "active_self_eval_verdict_counts": dict(telemetry_self_eval_verdict_counts),
         },
     }

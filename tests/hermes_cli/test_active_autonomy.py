@@ -329,12 +329,14 @@ def test_board_health_emits_runtime_telemetry_state_for_active_tasks(kanban_home
     assert runtime["state_freshness_seconds"] == 120
     assert runtime["active_watchdog_counts"] == {"live": 1}
     assert runtime["active_truth_counts"] == {"telemetry_verified_active": 1}
+    assert runtime["active_self_eval_verdict_counts"] == {"pass": 1}
     assert len(runtime["active_watchdog"]) == 1
     row = runtime["active_watchdog"][0]
     assert row["task_id"] == task_id
     assert row["base_state"] == "live"
     assert row["reason_code"] == "fresh_live_receipt"
     assert row["telemetry_truth"] == "telemetry_verified_active"
+    assert row["self_eval_verdict"] == "pass"
     assert row["telemetry_state_path"] == str(state_path)
     assert row["telemetry_state_exists"] is True
     assert isinstance(row["telemetry_state_age_seconds"], int)
@@ -375,9 +377,11 @@ def test_board_health_marks_live_runtime_as_monitoring_weak_when_state_emit_fail
     runtime = snapshot["runtime_telemetry"]
     assert runtime["active_watchdog_counts"] == {"live": 1}
     assert runtime["active_truth_counts"] == {"monitoring_weak": 1}
+    assert runtime["active_self_eval_verdict_counts"] == {"inconclusive": 1}
     row = runtime["active_watchdog"][0]
     assert row["task_id"] == task_id
     assert row["telemetry_truth"] == "monitoring_weak"
+    assert row["self_eval_verdict"] == "inconclusive"
     assert row["telemetry_state_exists"] is False
     assert row["telemetry_state_age_seconds"] is None
 

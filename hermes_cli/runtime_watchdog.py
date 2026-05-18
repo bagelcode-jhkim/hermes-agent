@@ -26,6 +26,20 @@ TASK_TELEMETRY_STATE_DIR = "mina-task-telemetry"
 TELEMETRY_VERIFIED_ACTIVE = "telemetry_verified_active"
 MONITORING_WEAK = "monitoring_weak"
 
+SELF_EVAL_PASS = "pass"
+SELF_EVAL_FAIL = "fail"
+SELF_EVAL_INCONCLUSIVE = "inconclusive"
+SELF_EVAL_NOT_APPLICABLE = "not_applicable"
+
+SELF_EVAL_VERDICT_BY_TRUTH_LABEL = {
+    TELEMETRY_VERIFIED_ACTIVE: SELF_EVAL_PASS,
+    "zombie_active": SELF_EVAL_FAIL,
+    "probe_blind": SELF_EVAL_INCONCLUSIVE,
+    MONITORING_WEAK: SELF_EVAL_INCONCLUSIVE,
+}
+
+SELF_EVAL_ACTIVE_BASE_STATES = {"live", "stalled", "probe_blind", "zombie_active"}
+
 
 def humanize_auto_quarantine_reason(reason_code: str | None) -> str | None:
     if not reason_code:
@@ -142,6 +156,12 @@ def runtime_truth_label(
             return TELEMETRY_VERIFIED_ACTIVE
         return MONITORING_WEAK
     return str(base_state or "unknown")
+
+
+def runtime_self_eval_verdict(*, base_state: str | None, truth_label: str | None) -> str:
+    if base_state not in SELF_EVAL_ACTIVE_BASE_STATES:
+        return SELF_EVAL_NOT_APPLICABLE
+    return SELF_EVAL_VERDICT_BY_TRUTH_LABEL.get(str(truth_label or ""), SELF_EVAL_NOT_APPLICABLE)
 
 
 def collect_watchdog_evidence(conn, task_id: str) -> dict[str, Any]:

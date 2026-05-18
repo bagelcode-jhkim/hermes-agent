@@ -87,6 +87,12 @@ def test_board_empty(client):
         "top_reason_label": None,
         "latest_auto_quarantine_at": 0,
     }
+    assert data["runtime_telemetry"]["active_watchdog"] == []
+    assert data["runtime_telemetry"]["active_watchdog_counts"] == {}
+    assert data["runtime_telemetry"]["active_truth_counts"] == {}
+    assert data["runtime_telemetry"]["active_self_eval_verdict_counts"] == {}
+    assert isinstance(data["runtime_telemetry"]["state_freshness_seconds"], int)
+    assert data["runtime_telemetry"]["state_dir"].endswith("mina-task-telemetry")
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +301,126 @@ def test_board_rollup_surfaces_auto_quarantine_summary(client, monkeypatch):
     assert rollup["reason_labels"]["reclaimed_then_probe_blind"] == "reclaim recurrence after blind probe"
     assert rollup["top_reason_code"] == "reclaimed_then_probe_blind"
     assert rollup["top_reason_label"] == "reclaim recurrence after blind probe"
+
+
+def test_board_surfaces_runtime_telemetry_summary(client, monkeypatch):
+    from hermes_cli import active_autonomy as aa
+
+    task = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "runtime telemetry visible task", "tenant": "t1"},
+    ).json()["task"]
+
+    monkeypatch.setattr(
+        aa,
+        "collect_board_snapshot",
+        lambda conn, stall_grace_seconds=300: {
+            "runtime_telemetry": {
+                "state_dir": "/tmp/mina-task-telemetry",
+                "state_freshness_seconds": 120,
+                "active_watchdog": [
+                    {
+                        "task_id": task["id"],
+                        "base_state": "live",
+                        "reason_code": "fresh_live_receipt",
+                        "telemetry_truth": "telemetry_verified_active",
+                        "self_eval_verdict": "pass",
+                        "telemetry_state_path": f"/tmp/mina-task-telemetry/{task['id']}.json",
+                        "telemetry_state_exists": True,
+                        "telemetry_state_age_seconds": 5,
+                    }
+                ],
+                "active_watchdog_counts": {"live": 1},
+                "active_truth_counts": {"telemetry_verified_active": 1},
+                "active_self_eval_verdict_counts": {"pass": 1},
+            }
+        },
+    )
+
+    board = client.get("/api/plugins/kanban/board").json()
+    assert board["runtime_telemetry"] == {
+        "state_dir": "/tmp/mina-task-telemetry",
+        "state_freshness_seconds": 120,
+        "active_watchdog": [
+            {
+                "task_id": task["id"],
+                "base_state": "live",
+                "reason_code": "fresh_live_receipt",
+                "telemetry_truth": "telemetry_verified_active",
+                "self_eval_verdict": "pass",
+                "telemetry_state_path": f"/tmp/mina-task-telemetry/{task['id']}.json",
+                "telemetry_state_exists": True,
+                "telemetry_state_age_seconds": 5,
+            }
+        ],
+        "active_watchdog_counts": {"live": 1},
+        "active_truth_counts": {"telemetry_verified_active": 1},
+        "active_self_eval_verdict_counts": {"pass": 1},
+    }
+
+
+def test_board_runtime_telemetry_respects_tenant_filter(client, monkeypatch):
+    from hermes_cli import active_autonomy as aa
+
+    task_t1 = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "tenant 1 runtime telemetry", "tenant": "t1"},
+    ).json()["task"]
+    task_t2 = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "tenant 2 runtime telemetry", "tenant": "t2"},
+    ).json()["task"]
+
+    monkeypatch.setattr(
+        aa,
+        "collect_board_snapshot",
+        lambda conn, stall_grace_seconds=300: {
+            "runtime_telemetry": {
+                "state_dir": "/tmp/mina-task-telemetry",
+                "state_freshness_seconds": 120,
+                "active_watchdog": [
+                    {
+                        "task_id": task_t1["id"],
+                        "base_state": "live",
+                        "reason_code": "fresh_live_receipt",
+                        "telemetry_truth": "telemetry_verified_active",
+                        "self_eval_verdict": "pass",
+                        "telemetry_state_path": f"/tmp/mina-task-telemetry/{task_t1['id']}.json",
+                        "telemetry_state_exists": True,
+                        "telemetry_state_age_seconds": 5,
+                    },
+                    {
+                        "task_id": task_t2["id"],
+                        "base_state": "zombie_active",
+                        "reason_code": "stale_live_receipt_owner_still_valid",
+                        "telemetry_truth": "zombie_active",
+                        "self_eval_verdict": "fail",
+                        "telemetry_state_path": f"/tmp/mina-task-telemetry/{task_t2['id']}.json",
+                        "telemetry_state_exists": True,
+                        "telemetry_state_age_seconds": 60,
+                    },
+                ],
+            }
+        },
+    )
+
+    board = client.get("/api/plugins/kanban/board?tenant=t1").json()
+    telemetry = board["runtime_telemetry"]
+    assert telemetry["active_watchdog"] == [
+        {
+            "task_id": task_t1["id"],
+            "base_state": "live",
+            "reason_code": "fresh_live_receipt",
+            "telemetry_truth": "telemetry_verified_active",
+            "self_eval_verdict": "pass",
+            "telemetry_state_path": f"/tmp/mina-task-telemetry/{task_t1['id']}.json",
+            "telemetry_state_exists": True,
+            "telemetry_state_age_seconds": 5,
+        }
+    ]
+    assert telemetry["active_watchdog_counts"] == {"live": 1}
+    assert telemetry["active_truth_counts"] == {"telemetry_verified_active": 1}
+    assert telemetry["active_self_eval_verdict_counts"] == {"pass": 1}
 
 
 def test_task_detail_surfaces_watchdog_diagnostic(client, monkeypatch):
